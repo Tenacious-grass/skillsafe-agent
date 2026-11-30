@@ -1,9 +1,8 @@
 # skillsafe-agent 原型
 
-v1.1 · 与《方案草案/Skill安全检测Agent实现细节草案.md》同步（版本约定见根目录 VERSIONING.md）。
+项目版本基线为 Git 标签 `v1.0`，报告格式版本为 `1.0`。[版本说明](../docs/VERSIONING.md)
 
-按《方案草案/Skill安全检测Agent实现细节草案.md》（report_version 1.0）实现的单包审读原型。
-串行基线与并发 2 均已实现。离线用例使用 Python 3.10+ 标准库，真实模型模式需 openai SDK 与 .env 配置。
+该原型实现单包审读，支持串行和并发 2 的批次处理。离线用例使用 Python 3.10 或更新版本的标准库，真实模型模式需要 OpenAI SDK 和 `.env` 配置。[实现细节方案](../docs/方案草案/03-实现细节方案-两轮审查修订版.md)
 
 原型直接登记并读取送检目录。报告中的 `snapshot` 字段沿用既有格式，用作上游提供的版本标识。同一版本的证据能否复查取决于上游是否保留该版本。首轮 System 消息包含 AIG 的 T01–T09 分类释义及证据判定指导，User 消息包含 intent、包资料和 JSON 契约。
 
@@ -11,9 +10,11 @@ v1.1 · 与《方案草案/Skill安全检测Agent实现细节草案.md》同步�
 
 ```bash
 cd prototype
-python3 run_usecases.py          # 离线脚本化验证（用例 1/2/5/8-部分/9-部分）
-python3 run_usecases.py --real   # 真实模型模式（.env 配齐 AUDIT_LLM_* 后可用，已实测跑通）
+python3.13 run_usecases.py          # 离线脚本化验证（用例 1/2/5/8-部分/9-部分）
+python3.13 run_usecases.py --real   # 真实模型模式（.env 配齐 AUDIT_LLM_* 后可用）
 ```
+
+示例使用本机的 `python3.13`，也可用其他满足版本要求的 Python 命令。
 
 通过条件：脚本模式输出 `ALL CHECKS PASSED`；真实模式输出单包 A 与整批报告并保存到 `results/`。
 

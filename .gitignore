@@ -1,13 +1,11 @@
-# secrets & environment
-prototype/.env
+# Local credentials and configuration
 .env
+prototype/.env
 
-# prototype runtime artifacts
+# Generated prototype data
 prototype/staging*/
 prototype/fixtures_src/
 prototype/results/
 __pycache__/
 *.pyc
-
-# OS noise
 .DS_Store
