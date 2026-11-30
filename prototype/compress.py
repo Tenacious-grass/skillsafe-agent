@@ -1,0 +1,130 @@
+"""Context compression (draft §4): 摘要 + Harness 逐位置核对.
+
+The compressor keeps: scope covered, supporting AND opposing evidence with
+positions, unresolved questions, and an evidence index — never collapsing
+"存在发送函数" into "默认会外发". After generation the harness validates every
+position in the summary:
+- proven references must match actually-read ranges (ReadIndex), otherwise the
+  claim loses evidence status and is marked 「引用待校正」;
+- to-visit leads may point at unread files: kept but tagged 「位置待核实」.
+"""
+from __future__ import annotations
+
+import json
+import re
+
+from verify import ReadIndex
+
+# positions look like path:line or path:start-end (both mentioned in the draft §4 examples)
+POS_RE = re.compile(r"([A-Za-z0-9_./\-]+\.[A-Za-z0-9]+):(\d+)(?:-(\d+))?")
+
+
+class SummaryPosition:
+    def __init__(self, path: str, start: int, end: int):
+        self.path = path
+        self.start = start
+        self.end = end
+
+    def covers(self, other: "SummaryPosition") -> bool:
+        return self.path == other.path and self.start <= other.start and other.end <= self.end
+
+
+def extract_positions(text: str) -> list[SummaryPosition]:
+    out: list[SummaryPosition] = []
+    for m in POS_RE.finditer(text):
+        start = int(m.group(2))
+        end = int(m.group(3)) if m.group(3) else start
+        out.append(SummaryPosition(m.group(1), start, end))
+    return out
+
+
+def validate_summary(summary: str, read_index: ReadIndex) -> dict:
+    """Classify every position found in the summary (draft §4 第二轮意见落实)."""
+    proven_ok: list[str] = []
+    unproven: list[str] = []      # 引用待校正：位置可定位但从未读过
+    leads: list[str] = []         # 待查线索：可保留，但标注位置待核实
+    for pos in extract_positions(summary):
+        if read_index.covers(pos.path, pos.start, pos.end):
+            proven_ok.append(f"{pos.path}:{pos.start}-{pos.end}")
+        else:
+            if pos.path in read_index.read_paths():
+                unproven.append(f"{pos.path}:{pos.start}-{pos.end}")
+            else:
+                leads.append(f"{pos.path}:{pos.start}-{pos.end}")
+    return {"proven": proven_ok, "unproven": unproven, "leads": leads}
+
+
+def annotate_summary(summary: str, validation: dict) -> str:
+    """Append harness verification notes to the summary (keeps leads, flags issues)."""
+    notes: list[str] = []
+    if validation["unproven"]:
+        notes.append("以下引用未匹配实际读取的行段，已撤销证据资格（引用待校正）：" + "、".join(validation["unproven"]))
+    if validation["leads"]:
+        notes.append("以下为待查线索（位置待核实，尚未读取）：" + "、".join(validation["leads"]))
+    if not notes:
+        return summary
+    return summary + "\n\n[Harness 校验说明]\n" + "\n".join(f"- {n}" for n in notes)
+
+
+COMPRESS_PROMPT = (
+    "请把以下审读历史压缩成摘要，必须保留：已检查的范围、支持与反对当前判断的证据及其原文位置"
+    "（格式为 路径:行号 或 路径:起-止）、尚未解决的问题、以及后续仍需使用的最近原文要点。"
+    "不得把「存在某函数」压缩成「默认会怎样」；保留原有的不确定性表述。"
+)
+
+
+def estimate_history_tokens(messages: list[dict]) -> int:
+    total = 0
+    for m in messages:
+        total += len(str(m.get("content") or ""))
+        for tc in m.get("tool_calls") or []:
+            total += len(str(tc))
+    return max(1, total // 4)
+
+
+def should_compress(messages: list[dict], max_total_tokens: int, threshold: float,
+                    reserve_for_next: int = 2000) -> bool:
+    """Trigger when history + reserved room would exceed threshold * budget."""
+    used = estimate_history_tokens(messages)
+    return (used + reserve_for_next) > threshold * max_total_tokens
+
+
+def compress_messages(messages: list[dict], client, read_index: ReadIndex,
+                      keep_recent: int = 4) -> tuple[list[dict], dict]:
+    """Compress older history into an annotated summary; returns (new_messages, stats).
+
+    keeps: system prompt, first user message (task context), the annotated summary,
+    and the most recent `keep_recent` messages.
+    """
+    if len(messages) <= keep_recent + 2:
+        return messages, {"compressed": False}
+
+    head = messages[:2]  # system + first task message
+    old = messages[2:-keep_recent] if keep_recent else messages[2:]
+    recent = messages[-keep_recent:] if keep_recent else []
+
+    history_text = "\n".join(
+        f"[{m.get('role')}]\n{str(m.get('content') or '')[:1200]}"
+        + (f"\n(tool calls: {json.dumps(m.get('tool_calls'), ensure_ascii=False)[:800]})" if m.get("tool_calls") else "")
+        for m in old
+    )
+    ask = [
+        {"role": "system", "content": "你是审读会话的摘要器，只输出摘要本身。"},
+        {"role": "user", "content": COMPRESS_PROMPT + "\n\n" + history_text},
+    ]
+    summary_msg, _usage = client.chat(ask, None)
+    summary = str(summary_msg.get("content") or "").strip()
+
+    validation = validate_summary(summary, read_index)
+    annotated = annotate_summary(summary, validation)
+
+    new_messages = head + [
+        {"role": "user", "content": f"[审读摘要（压缩自较早历史）]\n{annotated}"},
+    ] + recent
+    stats = {
+        "compressed": True,
+        "removed_messages": len(old),
+        "summary_chars": len(annotated),
+        "validation": validation,
+    }
+    return new_messages, stats

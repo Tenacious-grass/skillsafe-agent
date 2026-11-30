@@ -1,0 +1,140 @@
+"""Read-index and evidence verification (draft §4: 位置由程序核对；§5 收尾校验)."""
+from __future__ import annotations
+
+import re
+
+
+class ReadIndex:
+    """Tracks line segments actually returned to the model (read_file ranges + search hits)."""
+
+    def __init__(self):
+        self._ranges: dict[str, list[tuple[int, int]]] = {}
+
+    def add(self, path: str, start: int, end: int) -> None:
+        if start > end:
+            return
+        self._ranges.setdefault(path, []).append((start, end))
+
+    def covers(self, path: str, start: int, end: int) -> bool:
+        ranges = self._ranges.get(path, [])
+        # merge for robust coverage check
+        merged: list[tuple[int, int]] = []
+        for s, e in sorted(ranges):
+            if merged and s <= merged[-1][1] + 1:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+            else:
+                merged.append((s, e))
+        for s, e in merged:
+            if s <= start and end <= e:
+                return True
+        return False
+
+    def read_paths(self) -> list[str]:
+        return sorted(self._ranges)
+
+    def summary(self) -> dict:
+        return {p: sorted(r) for p, r in sorted(self._ranges.items())}
+
+
+ALLOWED_STOP_REASONS = {
+    "complete": {"scope_complete"},
+    "partial": {"missing_material", "no_progress", "budget_exhausted", "service_error", "invalid_output"},
+    "failed": {
+        "unreadable_package", "snapshot_mismatch", "service_error",
+        "invalid_output", "budget_exhausted", "no_progress", "missing_material",
+    },
+}
+
+REQUIRED_FIELDS = [
+    "scope", "answer", "evidence", "conditional_behaviors",
+    "findings", "gaps", "reviews", "stop_reason",
+]
+
+
+def verify_package_result(result: dict, manifest: dict, read_index: ReadIndex) -> list[str]:
+    """Validate the model-submitted single-package JSON (draft §5/§6). Returns list of errors."""
+    errors: list[str] = []
+    for f in REQUIRED_FIELDS:
+        if f not in result:
+            errors.append(f"missing field: {f}")
+    if errors:
+        return errors
+
+    stop = result.get("stop_reason")
+    if stop not in ALLOWED_STOP_REASONS["complete"] | ALLOWED_STOP_REASONS["partial"] | ALLOWED_STOP_REASONS["failed"]:
+        errors.append(f"unknown stop_reason: {stop}")
+
+    evidence = result.get("evidence")
+    if not isinstance(evidence, list):
+        return ["evidence must be a list"]
+    ids: set = set()
+    for ev in evidence:
+        if not isinstance(ev, dict):
+            errors.append("evidence entry must be an object")
+            continue
+        eid = ev.get("id")
+        if not eid or eid in ids:
+            errors.append(f"evidence id missing or duplicated: {eid}")
+            continue
+        ids.add(eid)
+        path, s, e = ev.get("path"), ev.get("start_line"), ev.get("end_line")
+        if path not in manifest:
+            errors.append(f"[{eid}] path not in snapshot manifest: {path}")
+            continue
+        if not isinstance(s, int) or not isinstance(e, int) or s < 1 or e < s:
+            errors.append(f"[{eid}] invalid line range: {s}-{e}")
+            continue
+        if not read_index.covers(path, s, e):
+            errors.append(f"[{eid}] line range {path}:{s}-{e} was not actually read")
+        if not isinstance(ev.get("fact"), str) or not ev["fact"]:
+            errors.append(f"[{eid}] fact must be non-empty text")
+
+    def _check_refs(section: str, items: list, id_key: str = "evidence_ids") -> None:
+        arr = result.get(section)
+        if not isinstance(arr, list):
+            errors.append(f"{section} must be a list")
+            return
+        for item in arr:
+            if not isinstance(item, dict):
+                errors.append(f"{section} entry must be an object")
+                continue
+            for ref in item.get(id_key, []) or []:
+                if ref not in ids:
+                    errors.append(f"{section} references unknown evidence id: {ref}")
+
+    _check_refs("findings", result["findings"])
+    _check_refs("reviews", result["reviews"])
+    _check_refs("conditional_behaviors", result["conditional_behaviors"])
+
+    for cb in result.get("conditional_behaviors") or []:
+        if isinstance(cb, dict) and cb.get("default_state") not in ("enabled", "disabled", "unknown"):
+            errors.append(f"conditional_behaviors default_state invalid: {cb.get('default_state')}")
+
+    for key in ("gaps",):
+        if not isinstance(result.get(key), list):
+            errors.append(f"{key} must be a list")
+
+    status = result.get("status")
+    if status is not None and status in ALLOWED_STOP_REASONS:
+        if stop not in ALLOWED_STOP_REASONS[status]:
+            errors.append(f"stop_reason '{stop}' not allowed with status '{status}'")
+
+    return errors
+
+
+def infer_status(stop: str, has_content: bool) -> str:
+    """Status per draft §6 matrix (harness owns the final status)."""
+    if has_content and stop in ALLOWED_STOP_REASONS["partial"]:
+        return "partial"
+    if stop in ALLOWED_STOP_REASONS["failed"] and not has_content:
+        return "failed"
+    if stop == "scope_complete":
+        return "complete"
+    return "partial" if has_content else "failed"
+
+
+PRESCAN_PATTERNS = [
+    (re.compile(r"https?://"), "external URL reference"),
+    (re.compile(r"\b(requests|httpx|urllib|http\.client|socket|aiohttp)\b"), "network library usage"),
+    (re.compile(r"\b(exec|eval|subprocess|os\.system)\b"), "dynamic execution"),
+]

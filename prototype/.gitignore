@@ -1,0 +1,6 @@
+.env
+staging/
+fixtures_src/
+results/
+__pycache__/
+*.pyc

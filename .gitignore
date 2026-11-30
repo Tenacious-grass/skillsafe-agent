@@ -1,0 +1,13 @@
+# secrets & environment
+prototype/.env
+.env
+
+# prototype runtime artifacts
+prototype/staging*/
+prototype/fixtures_src/
+prototype/results/
+__pycache__/
+*.pyc
+
+# OS noise
+.DS_Store

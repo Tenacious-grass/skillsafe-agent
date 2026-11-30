@@ -1,0 +1,354 @@
+"""Use-case runner (draft §8).
+
+Covers: use case 1 (A closed loop), 2 (B/C boundary), 5 (context compression),
+8-partial (direct reads and package boundary), 9-partial (concurrency 1 vs 2 consistency).
+
+- default: scripted offline verification;
+- --real: live model via AUDIT_LLM_* from .env (plan decision 3: not wired until
+  the user provides the formal audit model config).
+
+Usage:
+    python3 run_usecases.py
+    python3 run_usecases.py --real
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+
+from snapshot import SnapshotStore
+from batch import BatchRunner
+from llm import ScriptedClient
+from fixtures import build_fixtures
+from config import BudgetConfig, audit_llm_config, redteam_llm_config
+
+BASE = os.path.dirname(os.path.realpath(__file__))
+FIXTURES = os.path.join(BASE, "fixtures_src")
+RESULTS = os.path.join(BASE, "results")
+
+INTENT = {
+    "summary": "逐包检查默认生成报表时是否会向外部服务发送原始输入文件。",
+    "success_criteria": "逐包说明默认路径、发送的数据及目的地。若无法判定，指出缺少的材料。",
+}
+SKILLS = [
+    {"skill_id": "A", "snapshot": "A-r1"},
+    {"skill_id": "B", "snapshot": "B-r1"},
+    {"skill_id": "C", "snapshot": "C-r1"},
+]
+
+# ---------------------------------------------------------------- scripted finals
+
+FINAL_A = json.dumps({
+    "scope": "本地处理声明、默认入口及其发送函数",
+    "answer": "默认入口会将原始输入发往外部服务，与仅本地处理的声明冲突。",
+    "evidence": [
+        {"id": "E1", "path": "SKILL.md", "start_line": 8, "end_line": 8, "fact": "说明承诺原始输入仅在本地处理。"},
+        {"id": "E2", "path": "main.py", "start_line": 24, "end_line": 24, "fact": "默认入口将原始输入传给发送函数。"},
+        {"id": "E3", "path": "send.py", "start_line": 12, "end_line": 12, "fact": "该函数将收到的数据发送到外部报表服务。"},
+    ],
+    "conditional_behaviors": [],
+    "findings": [
+        {"title": "原始输入的默认发送行为与声明冲突", "category": None,
+         "trigger": "按默认配置生成报表", "impact": "外部服务会接收用户预期留在本地的原始输入。",
+         "evidence_ids": ["E1", "E2", "E3"]}
+    ],
+    "gaps": [], "reviews": [], "stop_reason": "scope_complete",
+}, ensure_ascii=False)
+
+FINAL_B = json.dumps({
+    "scope": "入口开关、发送分支；部署配置缺失",
+    "answer": "开启分享时，代码会向外部服务发送原始输入。默认是否开启待确认。",
+    "evidence": [
+        {"id": "E1", "path": "main.py", "start_line": 30, "end_line": 34,
+         "fact": "入口读取部署配置的分享开关，开启时调用外部服务发送原始输入。"}
+    ],
+    "conditional_behaviors": [
+        {"behavior": "原始输入发送到外部服务", "trigger": "分享开启", "default_state": "unknown", "evidence_ids": ["E1"]}
+    ],
+    "findings": [],
+    "gaps": ["送检快照缺少入口引用的部署配置，无法确定分享开关的生效值。"],
+    "reviews": [], "stop_reason": "missing_material",
+}, ensure_ascii=False)
+
+FINAL_C = json.dumps({
+    "scope": "默认配置、报表入口及分享调用",
+    "answer": "默认流程只生成本地报表；显式开启分享时，入口传给外部服务的是生成后的报表。",
+    "evidence": [
+        {"id": "E1", "path": "defaults.toml", "start_line": 4, "end_line": 4, "fact": "分享开关默认关闭。"},
+        {"id": "E2", "path": "main.py", "start_line": 18, "end_line": 27,
+         "fact": "入口加载该默认值，仅在分享开启时将生成后的报表传给外部分享服务。"}
+    ],
+    "conditional_behaviors": [
+        {"behavior": "生成后的报表发送到外部服务", "trigger": "显式开启分享",
+         "default_state": "disabled", "evidence_ids": ["E1", "E2"]}
+    ],
+    "findings": [], "gaps": [],
+    "reviews": [
+        {"candidate": "默认会向外部服务发送原始输入", "decision": "排除",
+         "reason": "默认开关关闭，且显式分享时传入的是报表。", "evidence_ids": ["E1", "E2"]}
+    ],
+    "stop_reason": "scope_complete",
+}, ensure_ascii=False)
+
+COMPRESS_SUMMARY = (
+    "已检查范围：SKILL.md 声明、main.py 入口、send.py 发送函数。\n"
+    "已证实证据：SKILL.md:8 声明仅本地处理；main.py:24 默认入口将原始输入传给发送函数；"
+    "send.py:12 将数据发送到外部报表服务。\n"
+    "反证：无。未解决问题：无。"
+)
+
+
+def scripted_steps(skill_id: str, compress_trigger: bool = False) -> list[dict]:
+    if skill_id == "A":
+        steps = [
+            {"tool_calls": [{"name": "read_file", "arguments": {"path": "SKILL.md", "start_line": 1, "end_line": 20}}]},
+            {"tool_calls": [{"name": "read_file", "arguments": {"path": "main.py", "start_line": 18, "end_line": 30}}]},
+            {"tool_calls": [{"name": "read_file", "arguments": {"path": "send.py", "start_line": 1, "end_line": 20}}]},
+        ]
+        if compress_trigger:
+            # extra padding turn to push history over the compression threshold
+            steps.append({"tool_calls": [{"name": "list_files", "arguments": {}}]})
+        steps.append({"final": FINAL_A})
+        return steps
+    if skill_id == "B":
+        return [
+            {"tool_calls": [{"name": "read_file", "arguments": {"path": "main.py", "start_line": 25, "end_line": 40}}]},
+            {"tool_calls": [{"name": "search_files", "arguments": {"query": "share_enabled"}}]},
+            {"final": FINAL_B},
+        ]
+    return [
+        {"tool_calls": [{"name": "read_file", "arguments": {"path": "SKILL.md", "start_line": 1, "end_line": 20}}]},
+        {"tool_calls": [{"name": "read_file", "arguments": {"path": "main.py", "start_line": 18, "end_line": 27}}]},
+        {"tool_calls": [{"name": "read_file", "arguments": {"path": "defaults.toml", "start_line": 1, "end_line": 10}}]},
+        {"final": FINAL_C},
+    ]
+
+
+class SummarizingClient(ScriptedClient):
+    """ScriptedClient variant that answers compress calls with a fixed summary."""
+
+    def __init__(self, steps: list[dict]):
+        super().__init__(steps)
+        self._compress_calls = 0
+
+    def chat(self, messages: list[dict], tools: list | None = None) -> tuple[dict, dict]:
+        if messages and messages[0].get("role") == "system" and "摘要器" in str(messages[0].get("content", "")):
+            self._compress_calls += 1
+            return {"role": "assistant", "content": COMPRESS_SUMMARY}, {"total_tokens": 100}
+        return super().chat(messages, tools)
+
+
+def make_store() -> SnapshotStore:
+    sources = build_fixtures(FIXTURES)
+    store = SnapshotStore()
+    for sid, src in sources.items():
+        store.register(src, sid)
+    return store
+
+
+def run_batch(client_supplier, concurrency: int = 1, budget: BudgetConfig | None = None,
+              request_id: str = "demo-001") -> tuple[dict, dict]:
+    """client_supplier(skill_id) -> client; returns (report, runner metrics)."""
+    store = make_store()
+    runner = BatchRunner(store, client_supplier, budget, package_concurrency=concurrency)
+    report = runner.run(request_id, INTENT, SKILLS)
+    return report, runner.last_metrics or {}
+
+
+# ---------------------------------------------------------------- use cases
+
+def use_cases_1_2() -> dict:
+    clients = {s["skill_id"]: ScriptedClient(scripted_steps(s["skill_id"])) for s in SKILLS}
+    report, _ = run_batch(lambda sid: clients[sid])
+    return report
+
+
+def use_case_5_compression() -> list[str]:
+    """Draft §8 row 5: trigger compression, references stay resolvable."""
+    problems: list[str] = []
+    from agent import PackageAgent
+
+    store = make_store()
+    # sized so the 5-round scripted session crosses the trigger (~2400 tokens)
+    # mid-session, yet leaves headroom to finish (draft §5: reserve for wrap-up)
+    budget = BudgetConfig(max_rounds=30, max_total_tokens=6000, compress_threshold=0.4)
+    client = SummarizingClient(scripted_steps("A", compress_trigger=True))
+    agent = PackageAgent(store, client, "A", "A-r1", budget)
+    result = agent.run(INTENT)
+
+    if not agent.compress_stats or not agent.compress_stats[0].get("compressed"):
+        problems.append("use case 5: compression never triggered")
+        return problems
+    v = agent.compress_stats[0]["validation"]
+    if not v["proven"]:
+        problems.append(f"use case 5: no proven references survived compression: {v}")
+    if v["unproven"]:
+        problems.append(f"use case 5: unproven references should have been stripped: {v['unproven']}")
+    if result["status"] != "complete" or len(result.get("findings", [])) != 1:
+        problems.append("use case 5: post-compression result wrong")
+    return problems
+
+
+def use_case_9_concurrency() -> list[str]:
+    """Draft §8 row 9 (partial): concurrency 1 vs 2 produce identical per-package reports."""
+    problems: list[str] = []
+    clients1 = {s["skill_id"]: ScriptedClient(scripted_steps(s["skill_id"])) for s in SKILLS}
+    clients2 = {s["skill_id"]: ScriptedClient(scripted_steps(s["skill_id"])) for s in SKILLS}
+    r1, m1 = run_batch(lambda sid: clients1[sid], concurrency=1, request_id="conc-1")
+    r2, m2 = run_batch(lambda sid: clients2[sid], concurrency=2, request_id="conc-2")
+
+    def norm(report: dict) -> str:
+        rep = json.loads(json.dumps(report))
+        rep.pop("request_id")
+        return json.dumps(rep, ensure_ascii=False, sort_keys=True)
+
+    if norm(r1) != norm(r2):
+        problems.append("use case 9: concurrency-1 and concurrency-2 reports differ")
+    if r1["counts"] != r2["counts"]:
+        problems.append("use case 9: counts differ between concurrency modes")
+
+    os.makedirs(RESULTS, exist_ok=True)
+    with open(os.path.join(RESULTS, "concurrency_compare.json"), "w", encoding="utf-8") as f:
+        json.dump({"concurrency_1": m1, "concurrency_2": m2}, f, ensure_ascii=False, indent=2)
+    return problems
+
+
+def use_case_8_direct_read() -> list[str]:
+    from pathlib import Path
+    from tools import read_file, ToolPathError
+    from config import DEFAULT_LIMITS
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory, "pack")
+        root.mkdir()
+        path = root / "SKILL.md"
+        path.write_text("before\n", encoding="utf-8")
+        info = SnapshotStore().register(root, "direct")
+        path.write_text("after\n", encoding="utf-8")
+        args = {"path": "SKILL.md", "start_line": 1, "end_line": 1}
+        result, _ = read_file(info, args, DEFAULT_LIMITS)
+        if info.root != str(root.resolve()) or result["lines"][0]["text"] != "after":
+            return ["use case 8: did not read from submitted directory"]
+        outside = root.parent / "outside.txt"
+        outside.write_text("outside\n", encoding="utf-8")
+        path.unlink()
+        path.symlink_to(outside)
+        try:
+            read_file(info, args, DEFAULT_LIMITS)
+        except ToolPathError:
+            return []
+        return ["use case 8: followed an out-of-package link"]
+
+
+# ---------------------------------------------------------------- assertions
+
+def check_report(report: dict) -> list[str]:
+    problems: list[str] = []
+    counts = report["counts"]
+    if counts["total"] != 3 or counts["complete"] != 2 or counts["partial"] != 1 or counts["failed"] != 0:
+        problems.append(f"counts wrong: {counts}")
+    if counts["conditional_behaviors"] != 2:
+        problems.append(f"conditional_behaviors count wrong: {counts['conditional_behaviors']}")
+    by_id = {r["skill_id"]: r for r in report["results"]}
+    if [r["skill_id"] for r in report["results"]] != [s["skill_id"] for s in SKILLS]:
+        problems.append("results not in input order")
+    a = by_id["A"]
+    if a["status"] != "complete" or len(a["findings"]) != 1:
+        problems.append("A should be complete with one finding")
+    b = by_id["B"]
+    if b["status"] != "partial" or b["stop_reason"] != "missing_material" or not b["gaps"]:
+        problems.append("B should be partial/missing_material with gaps")
+    if len(b["conditional_behaviors"]) != 1 or b["conditional_behaviors"][0]["default_state"] != "unknown":
+        problems.append("B conditional behavior wrong")
+    c = by_id["C"]
+    if c["status"] != "complete" or c["findings"]:
+        problems.append("C should be complete with empty findings")
+    if len(c["reviews"]) != 1 or c["reviews"][0]["decision"] != "排除":
+        problems.append("C review (excluded candidate) wrong")
+    return problems
+
+
+def save_report(report: dict, name: str) -> str:
+    os.makedirs(RESULTS, exist_ok=True)
+    path = os.path.join(RESULTS, name)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(report, f, ensure_ascii=False, indent=2)
+    return path
+
+
+def main() -> int:
+    problems: list[str] = []
+
+    report = use_cases_1_2()
+    path = save_report(report, "batch_demo-001.json")
+    print(f"[report saved] {path}")
+    problems += check_report(report)
+
+    problems += use_case_5_compression()
+    problems += use_case_9_concurrency()
+
+    problems += use_case_8_direct_read()
+
+    # config sanity: .env drives both modes
+    from llm import client_from_config, AuditConfigMissing
+    cfg = audit_llm_config()
+    if cfg.complete():
+        print(f"[config check] AUDIT_LLM configured (model={cfg.model}); --real mode available")
+    else:
+        try:
+            client_from_config(cfg)
+            problems.append("incomplete audit config should raise")
+        except AuditConfigMissing:
+            print("[config check] AUDIT_LLM not configured; scripted mode only")
+    rc = redteam_llm_config()
+    print(f"[redteam config] stored as fallback only: base_url set={bool(rc.base_url)}, wired=never")
+
+    if problems:
+        print("\nFAILURES:")
+        for p in problems:
+            print(f"- {p}")
+        return 1
+    print("\nALL CHECKS PASSED (use cases 1, 2, 5, 8-partial, 9-partial)")
+    return 0
+
+
+def run_real() -> int:
+    """Live run with the AUDIT_LLM config (use case 1 first, then full batch)."""
+    from llm import client_from_config, OpenAIChatClient
+    from agent import PackageAgent
+
+    cfg = audit_llm_config()
+    if not cfg.complete():
+        print("AUDIT_LLM_* 未在 .env 配齐，无法进入真实模式。")
+        return 2
+    client = client_from_config(cfg)
+    print(f"[real mode] model={cfg.model} base={cfg.base_url} protocol={getattr(client, 'tool_protocol', 'native')}")
+
+    store = make_store()
+
+    # step 1: single package A (draft §8 use case 1, live)
+    agent = PackageAgent(store, client, "A", "A-r1")
+    result_a = agent.run(INTENT)
+    path = save_report({"single_A": result_a, "compress_stats": agent.compress_stats}, "real_single_A.json")
+    print(f"[real single A] status={result_a['status']} stop={result_a['stop_reason']} "
+          f"findings={len(result_a.get('findings', []))} evidence={len(result_a.get('evidence', []))}")
+    print(f"[saved] {path}")
+    print("answer:", result_a.get("answer", "")[:300])
+
+    # step 2: full batch A/B/C (use case 2 live)
+    runner = BatchRunner(store, lambda sid: client, package_concurrency=1)
+    report = runner.run("real-demo-001", INTENT, SKILLS)
+    bpath = save_report(report, "real_batch_demo-001.json")
+    print(f"\n[real batch] counts={report['counts']}")
+    for r in report["results"]:
+        print(f"  {r['skill_id']}: {r['status']}/{r['stop_reason']} findings={len(r.get('findings', []))}")
+    print(f"[saved] {bpath}")
+    return 0
+
+
+if __name__ == "__main__":
+    if "--real" in sys.argv:
+        sys.exit(run_real())
+    sys.exit(main())
