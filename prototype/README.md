@@ -10,25 +10,20 @@
 
 ```bash
 cd prototype
-python3.13 run_usecases.py          # 离线脚本化验证（用例 1/2/5/8-部分/9-部分）
+python3.13 run_usecases.py          # 离线脚本化验证（用例 1/2/5/8-部分/9-部分、字段类型、收尾、输出额度）
 python3.13 run_usecases.py --real   # 真实模型模式（.env 配齐 AUDIT_LLM_* 后可用）
 ```
 
 示例使用本机的 `python3.13`，也可用其他满足版本要求的 Python 命令。
 
-通过条件：脚本模式输出 `ALL CHECKS PASSED`；真实模式输出单包 A 与整批报告并保存到 `results/`。
+脚本模式以 `ALL CHECKS PASSED` 为用例通过信号。`--real` 先审样例 A，再串行审 A/B/C，两份报告均写入 `results/`。只需要单包验收时，复用其中第一次 `PackageAgent.run(INTENT)` 的调用；核对报告中的状态、结论和原文证据，报告文件生成本身不代表验收通过。
 
-## 真实模式实测记录（2026-11-27）
-
-- 端点：`.env` 中 AUDIT_LLM_*（当前临时使用用户提供的 vLLM 端点，模型 qwen3.5-4b-claude-4.6）。
-- **网络**：代理 TUN（utun4）会截走发往 REDACTED-NET 的流量导致空回复；通过 `AUDIT_LLM_SOURCE_IP` 绑定物理网卡（httpx `local_address` + `trust_env=False`）绕行。
-- **工具调用**：该 vLLM 未开 `--enable-auto-tool-choice`，客户端自动降级为文本协议（`<tool_call {...} </tool_call`），含未闭合/漂移格式的宽容解析（Qwen 原生风格）与出站消息归一化。
-- **实测结果**：A complete（8 证据、1 finding：默认外发与声明冲突）；B partial/missing_material（条件外发 finding 保留、default_state=unknown、gaps 写明缺部署配置及影响）；C complete（复核排除、条件行为 disabled）——三包均与草案 §6 示例预期一致。
-- **已知观察**：提示词第一轮迭代即生效——补「关键材料缺失必须 missing_material、数据外发不属 T08」规则后，B 从错误的 complete/T08 修正为 partial/missing_material。
+需要回看具体样例、工具轨迹和复跑结果时，查阅[验证记录](../docs/验证记录.md)。
 
 ## 配置（.env）
 
-- `AUDIT_LLM_BASE_URL / AUDIT_LLM_API_KEY / AUDIT_LLM_MODEL`：正式审读模型，三项齐全后 `--real` 可用；未提供前一律脚本化替身（第二阶段计划决策 3）。
+- `AUDIT_LLM_BASE_URL / AUDIT_LLM_API_KEY / AUDIT_LLM_MODEL`：正式审读模型，三项齐全后 `--real` 可用。默认命令使用离线脚本替身；`--real` 缺少配置时明确退出，不自动切换为离线模式。
+- `AUDIT_LLM_SOURCE_IP`：可选，绑定本机物理网卡 IPv4 以绕开代理 TUN。该地址不在本机时（例如 DHCP 续约后变化）客户端启动即报错并提示更新，不再等到建连时抛 `Errno 49`。留空表示不绑定。
 - `REDTEAM_LLM_BASE_URL / REDTEAM_LLM_API_KEY / REDTEAM_LLM_MODEL`：无围栏红队 API，**仅存备用，不接入审读流程**（决策 1）；如需连通性冒烟须经用户确认，结果不作为提示词效果结论。
 - `.env` 已被 `.gitignore` 排除；入库模板见 `.env.example`。
 
@@ -40,26 +35,34 @@ python3.13 run_usecases.py --real   # 真实模型模式（.env 配齐 AUDIT_LLM
 | `tools.py` | §4 三种只读工具 | list_files / search_files / read_file，游标绑定快照与工具，EOF/超长行/编码边界 |
 | `agent.py` | §3 §5 单包会话 | 系统审计规则和 T01–T09 释义、目录与预扫首条消息、工具循环、压缩触发、最终 JSON 校验与修正、状态判定 |
 | `compress.py` | §4 上下文压缩 | 触发估算、摘要生成、Harness 逐位置核对（已证实/待校正/待核实三分类） |
-| `review.py` | §5 按需复核 | 结构化复核输入输出、新证据核验、reviews 字段归一、new_session 对照桩 |
+| `review.py` | §5 按需复核 | 结构化复核辅助函数，尚未接入主循环 |
 | `verify.py` | §4 §5 §6 | 读段索引、证据核验（引用必须在已读行段内）、状态×停止原因矩阵、预扫规则 |
 | `report.py` | §6 §7 | report_version 1.0 组装、counts（含 conditional_behaviors）、失败外壳、请求指纹 |
-| `batch.py` | §7 | 并发 1/2 调度（双上限）、指纹登记与冲突拒绝、单包异常隔离、对照指标 |
+| `batch.py` | §7 | 包并发 1/2、指纹登记与冲突拒绝、单包异常隔离、批次指标 |
 | `llm.py` | §7 | 配置驱动客户端（OpenAI 兼容）+ ScriptedClient 脚本替身 + SummarizingClient |
 | `fixtures.py` | §6 示例 | A/B/C 样例包（行号对齐草案示例） |
 
-## 已验证行为（对应 §8 验收表）
+## 离线脚本覆盖
+
+以下编号是 `run_usecases.py` 的运行标签。与设计 §8 对照时，串行与并发报告一致性对应验收表的第 5 项，不代表第 9 项的同名输入与重放已验证。离线脚本使用预设回复。
 
 - 用例 1：A 单包闭环——三处证据引用均通过程序核验，findings 1 条（category null）。
 - 用例 2：B partial + missing_material（条件行为 default_state unknown）；C complete + 复核排除记录。
 - 用例 5：压缩触发后，摘要中已证实引用全部可定位、无未匹配行段残留，压缩后仍产出完整结论。
 - 用例 8（部分）：直接读取登记目录的当前内容，拒绝跟随包外符号链接。
 - 用例 9（部分）：并发 1 与并发 2 两份报告逐包语义一致，counts 相同；指标写入 `results/concurrency_compare.json`。
+- 字段类型：`scope` 为数组、`scope` 为空、`reviews[].decision` 不在四值内时均被拒绝；合规取值被接受。
+- 类型修正回路：数组型 `scope` 被拒后，错误信息点名字段，同一会话重新提交合规结果并被接受。
+- 收尾调用：预算耗尽时把预留的最后一轮用于收尾（不提供工具）。提交通过校验则保留其证据；未通过则退化为只含已读行段的外壳，`evidence` 保持为空。
+- 空回复停止：连续两次空回复即按 `service_error` 收尾，不再重试到预算耗尽。
+- 输出额度：窗口从服务端元数据读取，每次请求携带 `max_tokens`（取配置上限与「窗口 − 已用 − 余量」的较小值，下限 512）；压缩按「窗口 × 阈值」触发，已用量以 `prompt_tokens` 为准。
 - 批次按输入顺序返回，counts 总和等于送检数。
 
-## 已知边界（与草案/计划声明一致）
+## 已知边界
 
-- 复用/重放语义仅覆盖当前进程生命周期（§7）。
-- new_session 复核对照与指标待实现。上面的真实模型记录为修订前的历史记录。
+- 请求指纹登记在同一批次执行器实例内生效；相同请求仍会重新执行，尚未实现任务或结果复用（§7）。
+- 模型可在原会话回读并填写报告的 `reviews`；程序尚未接入独立的结构化复核步骤或新会话对照。
 - `--real` 在 AUDIT 配置缺失时给出明确指引并退出（exit 2），不会静默失败。
 - 证据核验只校验「位置已读、可定位」；「原文能否支持该句话」由模型判断（草案 §5 复核分工）。
+- 模型退化仍拦不住，但影响被限制在单次输出内：每次请求带 `max_tokens`，模型写飞时会被截断，历史不会一次性顶满窗口。窗口读不到服务端元数据时按默认 16000 分配额度；服务端不回报 `prompt_tokens` 时退回字符估算，该估算对中文偏低，压缩可能偏晚。复现与对比见[验证记录](../docs/验证记录.md) 2026-11-30。
 

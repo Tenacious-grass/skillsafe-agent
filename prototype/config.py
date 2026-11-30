@@ -9,8 +9,17 @@ class BudgetConfig:
     max_total_tokens: int = 200_000
     deadline_seconds: float = 600.0
     reserve_rounds: int = 1  # room reserved for the final submission
-    # context compression (draft §4): trigger when estimated next call exceeds this share
-    compress_threshold: float = 0.6
+    empty_reply_limit: int = 2  # consecutive empty model replies before wrap-up
+    # context window and the input/output split (draft §4 压缩时机与输出额度)
+    context_window: int = 0      # 0 = ask the server; falls back to DEFAULT_CONTEXT_WINDOW
+    compress_threshold: float = 0.75  # compress when used > window * threshold
+    max_output_tokens: int = 4096     # per-request output cap
+    min_output_tokens: int = 512      # floor, so a request never has zero room
+    output_margin: int = 512          # headroom kept below the window
+
+
+# used when neither the server nor the caller reports a context window
+DEFAULT_CONTEXT_WINDOW = 16000
 
 
 @dataclass

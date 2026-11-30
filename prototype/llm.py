@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import socket
 
 
 class ModelClientError(Exception):
@@ -46,6 +47,18 @@ def client_from_config(config, scripted_steps_supplier=None):
     return OpenAIChatClient(config.model, config.api_key, config.base_url, config.source_ip)
 
 
+def _can_bind(ip: str) -> bool:
+    """True when the address is assigned to a local interface (bind probe)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind((ip, 0))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
 class OpenAIChatClient:
     """OpenAI-compatible client. When config.source_ip is set, bind the local
     source address and disable env-proxy/trust_env — required to bypass a TUN
@@ -60,9 +73,17 @@ class OpenAIChatClient:
                 "real mode requires the openai SDK: python3 -m pip install openai"
             ) from exc
         self.model = model
+        self.base_url = (base_url or "").rstrip("/")
         self.tool_protocol = "native"  # auto-degrades to "text" on vLLM without tool parsers
+        self._window: int | None = None
         client_kwargs: dict = {}
         if source_ip:
+            if not _can_bind(source_ip):
+                # a stale DHCP lease otherwise surfaces as an opaque Errno 49 mid-request
+                raise ModelClientError(
+                    f"AUDIT_LLM_SOURCE_IP={source_ip} 不是本机当前可用地址（网卡地址可能已变化）。"
+                    "请用 ifconfig 查看物理网卡（如有线/Wi-Fi 的 IPv4）后更新 .env，或留空表示不绑定源地址。"
+                )
             # httpx >= 0.29: local_address takes a plain IP string
             transport = httpx.HTTPTransport(local_address=source_ip)
             client_kwargs["http_client"] = httpx.Client(
@@ -70,18 +91,40 @@ class OpenAIChatClient:
             )
         else:
             client_kwargs["http_client"] = httpx.Client(trust_env=False, timeout=300.0)
+        self._http = client_kwargs["http_client"]
         self._client = openai.OpenAI(api_key=api_key, base_url=base_url, **client_kwargs)
 
-    def chat(self, messages: list[dict], tools: list | None = None) -> tuple[dict, dict]:
-        if self.tool_protocol == "text":
-            return self._chat_text_protocol(messages, tools)
+    def context_window(self) -> int:
+        """Best-effort model window from server metadata (draft §4); 0 when unknown."""
+        if self._window is not None:
+            return self._window
+        self._window = 0
+        if not self.base_url:
+            return 0
         try:
-            return self._chat_native(messages, tools)
+            resp = self._http.get(self.base_url + "/models", timeout=10.0)
+            payload = resp.json()
+        except Exception:
+            return 0
+        for entry in payload.get("data") or []:
+            for key in ("max_model_len", "context_length", "max_context_length"):
+                value = entry.get(key)
+                if isinstance(value, int) and value > 0:
+                    self._window = value
+                    return value
+        return 0
+
+    def chat(self, messages: list[dict], tools: list | None = None,
+             max_tokens: int | None = None) -> tuple[dict, dict]:
+        if self.tool_protocol == "text":
+            return self._chat_text_protocol(messages, tools, max_tokens)
+        try:
+            return self._chat_native(messages, tools, max_tokens)
         except ModelClientError as exc:
             if "tool" in str(exc).lower():
                 # vLLM without --enable-auto-tool-choice: fall back to text protocol
                 self.tool_protocol = "text"
-                return self._chat_text_protocol(messages, tools)
+                return self._chat_text_protocol(messages, tools, max_tokens)
             raise
 
     @staticmethod
@@ -115,19 +158,22 @@ class OpenAIChatClient:
             out.append(m)
         return out
 
-    def _chat_native(self, messages: list[dict], tools: list | None) -> tuple[dict, dict]:
+    def _chat_native(self, messages: list[dict], tools: list | None,
+                     max_tokens: int | None = None) -> tuple[dict, dict]:
         try:
             resp = self._client.chat.completions.create(
                 model=self.model,
                 messages=self._normalize_outbound(messages, "native"),
                 tools=tools or None,
                 temperature=0,
+                **({"max_tokens": max_tokens} if max_tokens else {}),
             )
         except Exception as exc:
             raise ModelClientError(str(exc)) from exc
         return self._extract(resp)
 
-    def _chat_text_protocol(self, messages: list[dict], tools: list | None) -> tuple[dict, dict]:
+    def _chat_text_protocol(self, messages: list[dict], tools: list | None,
+                            max_tokens: int | None = None) -> tuple[dict, dict]:
         msgs = self._normalize_outbound(messages, "text")
         if tools:
             spec = json.dumps(tools, ensure_ascii=False)
@@ -140,6 +186,7 @@ class OpenAIChatClient:
         try:
             resp = self._client.chat.completions.create(
                 model=self.model, messages=msgs, temperature=0,
+                **({"max_tokens": max_tokens} if max_tokens else {}),
             )
         except Exception as exc:
             raise ModelClientError(str(exc)) from exc
@@ -202,7 +249,8 @@ class ScriptedClient:
         self.steps = steps
         self.i = 0
 
-    def chat(self, messages: list[dict], tools: list | None = None) -> tuple[dict, dict]:
+    def chat(self, messages: list[dict], tools: list | None = None,
+             max_tokens: int | None = None) -> tuple[dict, dict]:
         if self.i >= len(self.steps):
             raise ModelClientError("script exhausted before submission")
         step = self.steps[self.i]

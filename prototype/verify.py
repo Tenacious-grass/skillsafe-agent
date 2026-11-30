@@ -35,6 +35,20 @@ class ReadIndex:
     def summary(self) -> dict:
         return {p: sorted(r) for p, r in sorted(self._ranges.items())}
 
+    def compact(self) -> list[str]:
+        """Read ranges as "path:1-8,12" strings for partial (non-evidence) reporting."""
+        out: list[str] = []
+        for path, ranges in sorted(self._ranges.items()):
+            merged: list[tuple[int, int]] = []
+            for s, e in sorted(ranges):
+                if merged and s <= merged[-1][1] + 1:
+                    merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+                else:
+                    merged.append((s, e))
+            spans = ", ".join(f"{s}-{e}" if s != e else str(s) for s, e in merged)
+            out.append(f"{path}:{spans}")
+        return out
+
 
 ALLOWED_STOP_REASONS = {
     "complete": {"scope_complete"},
@@ -50,6 +64,9 @@ REQUIRED_FIELDS = [
     "findings", "gaps", "reviews", "stop_reason",
 ]
 
+# draft §5/§6: reviews[].decision is bound to these four values, no synonyms
+REVIEW_DECISIONS = ("保留", "修正", "排除", "待确认")
+
 
 def verify_package_result(result: dict, manifest: dict, read_index: ReadIndex) -> list[str]:
     """Validate the model-submitted single-package JSON (draft §5/§6). Returns list of errors."""
@@ -63,6 +80,15 @@ def verify_package_result(result: dict, manifest: dict, read_index: ReadIndex) -
     stop = result.get("stop_reason")
     if stop not in ALLOWED_STOP_REASONS["complete"] | ALLOWED_STOP_REASONS["partial"] | ALLOWED_STOP_REASONS["failed"]:
         errors.append(f"unknown stop_reason: {stop}")
+
+    # field types (draft §6): scope/answer are single strings, never arrays or objects
+    for key in ("scope", "answer"):
+        value = result.get(key)
+        if not isinstance(value, str):
+            errors.append(
+                f"{key} 必须是字符串（一段话），不能是 {type(value).__name__}；请合并为一段文字后重新提交")
+    if isinstance(result.get("scope"), str) and not result["scope"].strip():
+        errors.append("scope 不能为空，请写一段话概括实际检查的范围")
 
     evidence = result.get("evidence")
     if not isinstance(evidence, list):
@@ -109,6 +135,14 @@ def verify_package_result(result: dict, manifest: dict, read_index: ReadIndex) -
     for cb in result.get("conditional_behaviors") or []:
         if isinstance(cb, dict) and cb.get("default_state") not in ("enabled", "disabled", "unknown"):
             errors.append(f"conditional_behaviors default_state invalid: {cb.get('default_state')}")
+
+    for rv in result.get("reviews") or []:
+        if not isinstance(rv, dict):
+            continue
+        decision = rv.get("decision")
+        if decision not in REVIEW_DECISIONS:
+            errors.append(
+                f"reviews[].decision 取值无效: {decision!r}；只能是 {'、'.join(REVIEW_DECISIONS)}")
 
     for key in ("gaps",):
         if not isinstance(result.get(key), list):

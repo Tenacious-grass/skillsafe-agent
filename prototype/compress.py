@@ -82,11 +82,16 @@ def estimate_history_tokens(messages: list[dict]) -> int:
     return max(1, total // 4)
 
 
-def should_compress(messages: list[dict], max_total_tokens: int, threshold: float,
-                    reserve_for_next: int = 2000) -> bool:
-    """Trigger when history + reserved room would exceed threshold * budget."""
-    used = estimate_history_tokens(messages)
-    return (used + reserve_for_next) > threshold * max_total_tokens
+def should_compress(messages: list[dict], limit_tokens: int, threshold: float,
+                    reserve_for_next: int = 2000, used_tokens: int = 0) -> bool:
+    """Draft §4: trigger on real prompt usage when the server reports it.
+
+    `limit_tokens` is the context window (or the token budget when the window is
+    unknown). `used_tokens` is the last reported prompt_tokens; 0 falls back to
+    the character estimate, which understates Chinese text.
+    """
+    used = used_tokens or estimate_history_tokens(messages)
+    return (used + reserve_for_next) > threshold * limit_tokens
 
 
 def compress_messages(messages: list[dict], client, read_index: ReadIndex,

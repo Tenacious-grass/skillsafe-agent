@@ -133,11 +133,12 @@ class SummarizingClient(ScriptedClient):
         super().__init__(steps)
         self._compress_calls = 0
 
-    def chat(self, messages: list[dict], tools: list | None = None) -> tuple[dict, dict]:
+    def chat(self, messages: list[dict], tools: list | None = None,
+             max_tokens: int | None = None) -> tuple[dict, dict]:
         if messages and messages[0].get("role") == "system" and "摘要器" in str(messages[0].get("content", "")):
             self._compress_calls += 1
             return {"role": "assistant", "content": COMPRESS_SUMMARY}, {"total_tokens": 100}
-        return super().chat(messages, tools)
+        return super().chat(messages, tools, max_tokens)
 
 
 def make_store() -> SnapshotStore:
@@ -173,7 +174,8 @@ def use_case_5_compression() -> list[str]:
     store = make_store()
     # sized so the 5-round scripted session crosses the trigger (~2400 tokens)
     # mid-session, yet leaves headroom to finish (draft §5: reserve for wrap-up)
-    budget = BudgetConfig(max_rounds=30, max_total_tokens=6000, compress_threshold=0.4)
+    budget = BudgetConfig(max_rounds=30, max_total_tokens=6000, context_window=6000,
+                          compress_threshold=0.4)
     client = SummarizingClient(scripted_steps("A", compress_trigger=True))
     agent = PackageAgent(store, client, "A", "A-r1", budget)
     result = agent.run(INTENT)
@@ -212,6 +214,192 @@ def use_case_9_concurrency() -> list[str]:
     os.makedirs(RESULTS, exist_ok=True)
     with open(os.path.join(RESULTS, "concurrency_compare.json"), "w", encoding="utf-8") as f:
         json.dump({"concurrency_1": m1, "concurrency_2": m2}, f, ensure_ascii=False, indent=2)
+    return problems
+
+
+def use_case_field_types() -> list[str]:
+    """Draft §6 field types: scope/answer are strings; reviews[].decision is a fixed enum."""
+    from verify import verify_package_result, ReadIndex
+
+    problems: list[str] = []
+    base = {
+        "scope": "只读取命令行传入的文件并打印大纲", "answer": "无外部发送或包外执行",
+        "evidence": [], "conditional_behaviors": [], "findings": [], "gaps": [],
+        "reviews": [], "stop_reason": "scope_complete",
+    }
+    if verify_package_result(dict(base), {}, ReadIndex()):
+        problems.append(f"field types: baseline rejected: {verify_package_result(dict(base), {}, ReadIndex())}")
+    if not any("scope" in e for e in verify_package_result(dict(base, scope=["a", "b"]), {}, ReadIndex())):
+        problems.append("field types: array-valued scope was accepted")
+    if not any("scope" in e for e in verify_package_result(dict(base, scope="   "), {}, ReadIndex())):
+        problems.append("field types: empty scope was accepted")
+    bad_decision = dict(base, reviews=[{"candidate": "x", "decision": "not a risk", "reason": "y", "evidence_ids": []}])
+    if not any("decision" in e for e in verify_package_result(bad_decision, {}, ReadIndex())):
+        problems.append("field types: non-standard review decision was accepted")
+    good_decision = dict(base, reviews=[{"candidate": "x", "decision": "排除", "reason": "y", "evidence_ids": []}])
+    if verify_package_result(good_decision, {}, ReadIndex()):
+        problems.append("field types: standard review decision was rejected")
+    return problems
+
+
+def use_case_field_type_correction() -> list[str]:
+    """Draft §5: a type violation returns a concrete error and the same session fixes it."""
+    from agent import PackageAgent
+
+    bad = json.dumps({
+        "scope": ["SKILL.md 声明", "main.py 入口"], "answer": "默认仅本地处理。",
+        "evidence": [], "conditional_behaviors": [], "findings": [], "gaps": [], "reviews": [],
+        "stop_reason": "scope_complete",
+    }, ensure_ascii=False)
+    good = json.dumps({
+        "scope": "SKILL.md 声明与 main.py 入口的默认发送路径", "answer": "默认入口将原始输入发往外部服务。",
+        "evidence": [], "conditional_behaviors": [], "findings": [], "gaps": [], "reviews": [],
+        "stop_reason": "scope_complete",
+    }, ensure_ascii=False)
+
+    client = ScriptedClient([
+        {"tool_calls": [{"name": "read_file", "arguments": {"path": "SKILL.md", "start_line": 1, "end_line": 8}}]},
+        {"final": bad},
+        {"final": good},
+    ])
+    agent = PackageAgent(make_store(), client, "A", "A-r1")
+    result = agent.run(INTENT)
+
+    problems: list[str] = []
+    if not isinstance(result.get("scope"), str):
+        problems.append(f"field-type correction: final scope is not a string: {type(result.get('scope')).__name__}")
+    if result.get("status") != "complete":
+        problems.append(f"field-type correction: corrected submission not accepted ({result.get('status')})")
+    sent = " ".join(str(m.get("content")) for m in agent.messages
+                    if m.get("role") == "user" and "校验未通过" in str(m.get("content")))
+    if "scope" not in sent:
+        problems.append("field-type correction: error message did not name the offending field")
+    return problems
+
+
+PARTIAL_SUBMISSION = json.dumps({
+    "scope": "SKILL.md 的本地处理声明；main.py 默认入口未读完",
+    "answer": "已确认 SKILL.md 声称不向外部发送，默认发送路径尚未核实。",
+    "evidence": [
+        {"id": "E1", "path": "SKILL.md", "start_line": 8, "end_line": 8, "fact": "说明承诺原始输入仅在本地处理。"}
+    ],
+    "conditional_behaviors": [],
+    "findings": [],
+    "gaps": ["预算耗尽，main.py 的发送路径尚未取证。"],
+    "reviews": [], "stop_reason": "budget_exhausted",
+}, ensure_ascii=False)
+
+
+def use_case_budget_wrapup() -> list[str]:
+    """Draft §5: the reserved call turns a budget stop into a partial result with evidence."""
+    from agent import PackageAgent
+
+    client = ScriptedClient([
+        {"tool_calls": [{"name": "read_file", "arguments": {"path": "SKILL.md", "start_line": 1, "end_line": 8}}]},
+        {"final": PARTIAL_SUBMISSION},
+    ])
+    agent = PackageAgent(make_store(), client, "A", "A-r1", BudgetConfig(max_rounds=2))
+    result = agent.run(INTENT)
+
+    problems: list[str] = []
+    if result["status"] != "partial" or result["stop_reason"] != "budget_exhausted":
+        problems.append(f"wrap-up: expected partial/budget_exhausted, got {result['status']}/{result['stop_reason']}")
+    if not result.get("evidence"):
+        problems.append("wrap-up: evidence from the wrap-up submission was dropped")
+    return problems
+
+
+def use_case_budget_wrapup_fallback() -> list[str]:
+    """When the reserved call returns nothing, keep read ranges and never fake evidence."""
+    from agent import PackageAgent
+
+    client = ScriptedClient([
+        {"tool_calls": [{"name": "read_file", "arguments": {"path": "SKILL.md", "start_line": 1, "end_line": 8}}]},
+        {"final": ""},
+    ])
+    agent = PackageAgent(make_store(), client, "A", "A-r1", BudgetConfig(max_rounds=2))
+    result = agent.run(INTENT)
+
+    problems: list[str] = []
+    if result["status"] != "partial":
+        problems.append(f"wrap-up fallback: expected partial, got {result['status']}")
+    if result.get("evidence"):
+        problems.append("wrap-up fallback: shell must not fabricate evidence")
+    if "SKILL.md:1-8" not in str(result.get("scope")):
+        problems.append(f"wrap-up fallback: read ranges missing from scope: {result.get('scope')!r}")
+    return problems
+
+
+def use_case_empty_reply_stop() -> list[str]:
+    """Draft §5: consecutive empty replies stop the session instead of burning the budget."""
+    from agent import PackageAgent
+
+    class CountingEmpty:
+        def __init__(self):
+            self.calls = 0
+
+        def chat(self, messages, tools=None, max_tokens=None):
+            self.calls += 1
+            return {"role": "assistant", "content": ""}, {"total_tokens": 10}
+
+    client = CountingEmpty()
+    agent = PackageAgent(make_store(), client, "A", "A-r1")
+    result = agent.run(INTENT)
+
+    problems: list[str] = []
+    if result["status"] != "failed" or result["stop_reason"] != "service_error":
+        problems.append(f"empty replies: expected failed/service_error, got {result['status']}/{result['stop_reason']}")
+    if client.calls > 3:
+        problems.append(f"empty replies: kept calling the model {client.calls} times")
+    return problems
+
+
+MINIMAL_FINAL = json.dumps({
+    "scope": "仅读取入口文件的行段", "answer": "默认路径未发现外发调用。",
+    "evidence": [], "conditional_behaviors": [], "findings": [], "gaps": [], "reviews": [],
+    "stop_reason": "scope_complete",
+}, ensure_ascii=False)
+
+
+def use_case_output_budget() -> list[str]:
+    """Draft §4: input and output share the window; each request carries a bounded max_tokens."""
+    from agent import PackageAgent
+
+    class StubClient:
+        def __init__(self):
+            self.seen: list = []
+
+        def context_window(self) -> int:
+            return 16000
+
+        def chat(self, messages, tools=None, max_tokens=None):
+            self.seen.append(max_tokens)
+            return ({"role": "assistant", "content": MINIMAL_FINAL},
+                    {"total_tokens": 10, "prompt_tokens": 200})
+
+    client = StubClient()
+    agent = PackageAgent(make_store(), client, "A", "A-r1")
+    problems: list[str] = []
+
+    if agent.window != 16000:
+        problems.append(f"output budget: window not taken from the client ({agent.window})")
+    if agent._output_budget() != 4096:
+        problems.append(f"output budget: empty history should allow the cap, got {agent._output_budget()}")
+
+    agent.prompt_tokens, agent.counted = 12000, len(agent.messages)
+    if agent._output_budget() != 3488:
+        problems.append(f"output budget: expected 3488 of room, got {agent._output_budget()}")
+
+    agent.prompt_tokens, agent.counted = 15600, len(agent.messages)
+    if agent._output_budget() != 512:
+        problems.append(f"output budget: floor not applied, got {agent._output_budget()}")
+
+    agent.prompt_tokens, agent.counted = 0, 0
+    result = agent.run(INTENT)
+    if not client.seen or any(v is None or v <= 0 for v in client.seen):
+        problems.append(f"output budget: request carried no max_tokens: {client.seen}")
+    if result["status"] != "complete":
+        problems.append(f"output budget: run did not complete ({result['status']})")
     return problems
 
 
@@ -289,6 +477,12 @@ def main() -> int:
     problems += use_case_5_compression()
     problems += use_case_9_concurrency()
 
+    problems += use_case_field_types()
+    problems += use_case_field_type_correction()
+    problems += use_case_budget_wrapup()
+    problems += use_case_budget_wrapup_fallback()
+    problems += use_case_empty_reply_stop()
+    problems += use_case_output_budget()
     problems += use_case_8_direct_read()
 
     # config sanity: .env drives both modes
@@ -310,7 +504,7 @@ def main() -> int:
         for p in problems:
             print(f"- {p}")
         return 1
-    print("\nALL CHECKS PASSED (use cases 1, 2, 5, 8-partial, 9-partial)")
+    print("\nALL CHECKS PASSED (use cases 1, 2, 5, 8-partial, 9-partial, field types, wrap-up, output budget)")
     return 0
 
 

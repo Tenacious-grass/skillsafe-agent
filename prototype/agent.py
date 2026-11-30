@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import time
 
-from config import BudgetConfig, DEFAULT_LIMITS, ToolLimits
+from config import BudgetConfig, DEFAULT_CONTEXT_WINDOW, DEFAULT_LIMITS, ToolLimits
 from snapshot import SnapshotInfo, SnapshotError
 from tools import (
     TOOL_DEFS, ToolParamError, ToolPathError, ToolDecodeError, CursorError,
@@ -16,8 +16,7 @@ from tools import (
 )
 from verify import ReadIndex, verify_package_result, infer_status, PRESCAN_PATTERNS
 from report import failed_shell
-from llm import estimate_tokens
-from compress import should_compress, compress_messages
+from compress import should_compress, compress_messages, estimate_history_tokens
 
 # sentences 3-5 below are the FIXED security boundary — do not weaken
 SYSTEM_PROMPT = (
@@ -54,11 +53,14 @@ findings.category 取匹配最充分的 T01–T09 代码。确认风险但不属
 SYSTEM_PROMPT += "\n\n" + AUDIT_GUIDANCE.strip()
 
 RESULT_CONTRACT = (
-    "最终提交一个 JSON 对象，字段：scope（实际检查范围）、answer（对 intent 的直接回答）、"
+    "最终提交一个 JSON 对象，字段：scope（字符串，用一段话概括实际检查范围，不得为空，不要用数组或分条列表）、"
+    "answer（字符串，对 intent 的直接回答）、"
     "evidence（数组，每条含 id/相对路径 path/start_line/end_line/fact，只引用本次实际读到的行段）、"
     "conditional_behaviors（数组，每条含 behavior/trigger/default_state: enabled|disabled|unknown/evidence_ids）、"
     "findings（数组，每条含 title/category/trigger/impact/evidence_ids；条件路径有越权或与声明冲突等风险依据时也列入，"
-    "只证实功能时写入 conditional_behaviors）、gaps（数组）、reviews（数组，每条含 candidate/decision/reason/evidence_ids）、"
+    "只证实功能时写入 conditional_behaviors）、gaps（数组）、"
+    "reviews（数组，每条含 candidate/decision/reason/evidence_ids；decision 只能取 保留|修正|排除|待确认 之一，"
+    "不要改写为其他说法）、"
     "stop_reason（scope_complete|missing_material|no_progress|budget_exhausted）。"
     "stop_reason 判定规则：若某项判断所需的关键材料不在包内——例如代码读取随部署提供的配置文件——"
     "必须设 stop_reason 为 missing_material，并把缺什么、它影响哪个结论写入 gaps；"
@@ -66,6 +68,42 @@ RESULT_CONTRACT = (
     "category 只在风险机制明确匹配时填写，数据外发本身不是 T08（T08 仅指第三方依赖引入的风险）。"
     "回复必须是纯 JSON，不要附加其他文字。"
 )
+
+# draft §5: the last budgeted call carries no tools and asks for a partial submission
+WRAPUP_INSTRUCTION = (
+    "预算已用尽（{reason}）。不要再调用工具，也不要补充新的检查。"
+    "请只根据已经读到的原文直接提交最终 JSON：已确认的内容写入 evidence 与 findings，"
+    "未解决的部分写入 gaps，stop_reason 设为 {stop}。"
+)
+
+EMPTY_REPLY_NUDGE = (
+    "本轮没有收到任何内容。请继续：需要材料就调用工具，信息已足够就直接提交最终 JSON。"
+)
+
+TOOL_SYNTAX_HINT = (
+    "工具调用格式不完整。必须严格使用：<tool_call {\"name\": \"工具名\", \"arguments\": {...}} </tool_call "
+    "（以 </tool_call 结尾）。请重新输出完整的工具调用块，或直接输出最终 JSON。"
+)
+
+
+def _strip_fence(raw: str) -> str:
+    text = raw.strip()
+    if text.startswith("```"):
+        text = text.strip("`")
+        if text.startswith("json"):
+            text = text[4:]
+        text = text.strip()
+    return text
+
+
+def _parse_json(raw: str) -> tuple[dict | None, str]:
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return None, str(exc)
+    if not isinstance(value, dict):
+        return None, "顶层必须是 JSON 对象"
+    return value, ""
 
 
 def _prescan(info: SnapshotInfo, limits: ToolLimits) -> list[str]:
@@ -99,8 +137,40 @@ class PackageAgent:
         self.limits = limits or DEFAULT_LIMITS
         self.read_index = ReadIndex()
         self.usage_total = 0
+        self.prompt_tokens = 0  # last reported prompt_tokens (draft §4 已用量)
+        self.counted = 0        # messages already covered by prompt_tokens
+        self.window = self._resolve_window()
         self.messages: list[dict] = []
         self.compress_stats: list[dict] = []
+
+    def _resolve_window(self) -> int:
+        """Draft §4: server metadata first, then config, then the default window."""
+        if self.budget.context_window:
+            return self.budget.context_window
+        getter = getattr(self.client, "context_window", None)
+        if callable(getter):
+            try:
+                reported = int(getter() or 0)
+            except Exception:
+                reported = 0
+            if reported > 0:
+                return reported
+        return DEFAULT_CONTEXT_WINDOW
+
+    # ------------------------------------------------------------------ window
+
+    def _used_tokens(self) -> int:
+        """Reported prompt size plus an estimate of what was appended since (draft §4)."""
+        if not self.prompt_tokens:
+            return estimate_history_tokens(self.messages)
+        pending = self.messages[self.counted:]
+        return self.prompt_tokens + (estimate_history_tokens(pending) if pending else 0)
+
+    def _output_budget(self) -> int:
+        """max_tokens for the next call: cap, remaining window room, and a floor (draft §4)."""
+        room = self.window - self._used_tokens() - self.budget.output_margin
+        return max(self.budget.min_output_tokens,
+                   min(self.budget.max_output_tokens, room))
 
     # ------------------------------------------------------------------ context
 
@@ -171,40 +241,48 @@ class PackageAgent:
         ]
 
         rounds = 0
-        last_model_result: dict | None = None
+        empty_turns = 0
+        # the last `reserve_rounds` of the budget is kept for the wrap-up call (draft §5)
+        loop_limit = max(1, self.budget.max_rounds - max(0, self.budget.reserve_rounds))
 
         try:
-            while rounds < self.budget.max_rounds:
+            while rounds < loop_limit:
                 if time.monotonic() > deadline:
-                    return self._finish_partial("budget_exhausted", "运行时间达到单包时限")
+                    return self._conclude("budget_exhausted", "运行时间达到单包时限", info)
                 rounds += 1
 
                 # context compression before the next model call (draft §4)
-                if should_compress(self.messages, self.budget.max_total_tokens,
-                                   self.budget.compress_threshold):
+                if should_compress(self.messages, self.window, self.budget.compress_threshold,
+                                   used_tokens=self._used_tokens()):
                     try:
                         self.messages, stats = compress_messages(
                             self.messages, self.client, self.read_index)
                         if stats.get("compressed"):
                             self.compress_stats.append(stats)
+                            self.prompt_tokens = 0
+                            self.counted = 0
                     except Exception:
                         # compression failure must not kill the session; retry next round
                         pass
 
+                max_out = self._output_budget()
                 try:
-                    msg, usage = self.client.chat(self.messages, TOOL_DEFS)
+                    msg, usage = self.client.chat(self.messages, TOOL_DEFS, max_tokens=max_out)
                 except Exception as exc:
                     # bounded retry once, then service_error terminal
                     try:
-                        msg, usage = self.client.chat(self.messages, TOOL_DEFS)
+                        msg, usage = self.client.chat(self.messages, TOOL_DEFS, max_tokens=max_out)
                     except Exception:
                         return self._finish_after_error("service_error", f"模型服务错误：{exc}")
                 self.usage_total += usage.get("total_tokens", 0)
+                self.counted = len(self.messages)
+                self.prompt_tokens = usage.get("prompt_tokens") or estimate_history_tokens(self.messages)
                 if self.usage_total > self.budget.max_total_tokens:
-                    return self._finish_partial("budget_exhausted", "token 预算耗尽")
+                    return self._conclude("budget_exhausted", "token 预算耗尽", info)
 
                 tool_calls = msg.get("tool_calls")
                 if tool_calls:
+                    empty_turns = 0
                     self.messages.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": tool_calls})
                     for call in tool_calls:
                         ok, content = self._execute_tool(call)
@@ -217,23 +295,24 @@ class PackageAgent:
                     continue
 
                 # no tool calls -> final submission attempt (draft §5: 模型回复为最终 JSON 即表示提交)
-                raw = (msg.get("content") or "").strip()
-                if raw.startswith("```"):
-                    raw = raw.strip("`")
-                    if raw.startswith("json"):
-                        raw = raw[4:]
-                    raw = raw.strip()
-                try:
-                    candidate = json.loads(raw)
-                except json.JSONDecodeError as exc:
+                raw = _strip_fence(msg.get("content") or "")
+                if not raw:
+                    # draft §5: 连续空回复按服务异常处理，不再逐轮空转
+                    empty_turns += 1
+                    if empty_turns >= self.budget.empty_reply_limit:
+                        return self._conclude("service_error", "模型连续返回空内容", info)
+                    self.messages.append({"role": "user", "content": EMPTY_REPLY_NUDGE})
+                    continue
+                empty_turns = 0
+
+                candidate, parse_error = _parse_json(raw)
+                if candidate is None:
                     self.messages.append({"role": "assistant", "content": msg.get("content") or ""})
                     # direct the fix at the actual failure: broken tool-call syntax vs broken final JSON
                     if "<tool_call" in raw or raw.lstrip().startswith("<{"):
-                        self.messages.append({"role": "user", "content":
-                            "工具调用格式不完整。必须严格使用：<tool_call {\"name\": \"工具名\", \"arguments\": {...}} </tool_call "
-                            "（以 </tool_call 结尾）。请重新输出完整的工具调用块，或直接输出最终 JSON。"})
+                        self.messages.append({"role": "user", "content": TOOL_SYNTAX_HINT})
                     else:
-                        self.messages.append({"role": "user", "content": f"最终 JSON 解析失败：{exc}。请重新提交，只回复纯 JSON。"})
+                        self.messages.append({"role": "user", "content": f"最终 JSON 解析失败：{parse_error}。请重新提交，只回复纯 JSON。"})
                     continue
 
                 errors = verify_package_result(candidate, info.manifest, self.read_index)
@@ -252,7 +331,43 @@ class PackageAgent:
                                 [f"送检目录不可用：{exc}"])
 
         # round budget exhausted
-        return self._finish_partial("budget_exhausted", "模型轮数达到上限")
+        return self._conclude("budget_exhausted", "模型轮数达到上限", info)
+
+    # ------------------------------------------------------------------ wrap-up
+
+    def _conclude(self, stop: str, reason: str, info: SnapshotInfo) -> dict:
+        """Spend the reserved call on a partial submission before falling back to a shell."""
+        if self.read_index.read_paths():
+            candidate = self._wrapup(stop, reason, info)
+            if candidate is not None:
+                result = self._accept(candidate)
+                if not result.get("gaps"):
+                    result["gaps"] = [f"预算在收尾前用尽（{reason}）。"]
+                return result
+        return self._finish_partial(stop, reason)
+
+    def _wrapup(self, stop: str, reason: str, info: SnapshotInfo) -> dict | None:
+        """Draft §5: no tools, ask for a JSON built from what was already read."""
+        self.messages.append({
+            "role": "user",
+            "content": WRAPUP_INSTRUCTION.format(reason=reason, stop=stop),
+        })
+        try:
+            msg, usage = self.client.chat(self.messages, None, max_tokens=self._output_budget())
+        except Exception:
+            return None
+        self.usage_total += usage.get("total_tokens", 0)
+        if msg.get("tool_calls"):
+            return None
+        raw = _strip_fence(msg.get("content") or "")
+        if not raw:
+            return None
+        candidate, _error = _parse_json(raw)
+        if candidate is None:
+            return None
+        if verify_package_result(candidate, info.manifest, self.read_index):
+            return None
+        return candidate
 
     # ------------------------------------------------------------------ terminals
 
@@ -265,20 +380,21 @@ class PackageAgent:
         return candidate
 
     def _finish_partial(self, stop: str, reason: str) -> dict:
-        has_content = bool(self.read_index.read_paths())
-        if not has_content:
+        """Shell used when the reserved call also failed: ranges only, never fake evidence."""
+        ranges = self.read_index.compact()
+        if not ranges:
             return failed_shell(self.skill_id, self.snapshot_id, stop, [reason])
         return {
             "skill_id": self.skill_id,
             "snapshot": self.snapshot_id,
             "status": "partial",
-            "scope": "已读位置：" + ", ".join(self.read_index.read_paths()),
+            "scope": "已读：" + "；".join(ranges),
             "answer": "",
             "evidence": [],
             "conditional_behaviors": [],
             "findings": [],
             "reviews": [],
-            "gaps": [f"预算耗尽（{reason}），已读范围未形成可提交的完整结论。"],
+            "gaps": [f"预算耗尽（{reason}），收尾提交未通过校验；已读行段见 scope，未覆盖部分需要补充材料。"],
             "stop_reason": stop,
         }
 
