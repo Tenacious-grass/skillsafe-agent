@@ -140,13 +140,12 @@ class PackageAgent:
         self.prompt_tokens = 0  # last reported prompt_tokens (draft §4 已用量)
         self.counted = 0        # messages already covered by prompt_tokens
         self.window = self._resolve_window()
+        self.wrapup_error = ""  # why the reserved call was rejected (surfaced in gaps)
         self.messages: list[dict] = []
         self.compress_stats: list[dict] = []
 
     def _resolve_window(self) -> int:
-        """Draft §4: server metadata first, then config, then the default window."""
-        if self.budget.context_window:
-            return self.budget.context_window
+        """Draft §4: server metadata first, then the configured value, then the default."""
         getter = getattr(self.client, "context_window", None)
         if callable(getter):
             try:
@@ -155,6 +154,8 @@ class PackageAgent:
                 reported = 0
             if reported > 0:
                 return reported
+        if self.budget.context_window:
+            return self.budget.context_window
         return DEFAULT_CONTEXT_WINDOW
 
     # ------------------------------------------------------------------ window
@@ -342,30 +343,46 @@ class PackageAgent:
             if candidate is not None:
                 result = self._accept(candidate)
                 if not result.get("gaps"):
-                    result["gaps"] = [f"预算在收尾前用尽（{reason}）。"]
+                    result["gaps"] = [f"本包提前终止（{reason}）。"]
                 return result
         return self._finish_partial(stop, reason)
 
     def _wrapup(self, stop: str, reason: str, info: SnapshotInfo) -> dict | None:
-        """Draft §5: no tools, ask for a JSON built from what was already read."""
+        """Draft §5: no tools, ask for a JSON built from what was already read.
+
+        The submitted stop_reason must equal the reason this package was cut short,
+        otherwise the report would claim an ending the harness did not observe.
+        """
+        self.wrapup_error = ""
         self.messages.append({
             "role": "user",
             "content": WRAPUP_INSTRUCTION.format(reason=reason, stop=stop),
         })
         try:
             msg, usage = self.client.chat(self.messages, None, max_tokens=self._output_budget())
-        except Exception:
+        except Exception as exc:
+            self.wrapup_error = f"收尾调用失败：{exc}"
             return None
         self.usage_total += usage.get("total_tokens", 0)
         if msg.get("tool_calls"):
+            self.wrapup_error = "收尾调用仍在请求工具"
             return None
         raw = _strip_fence(msg.get("content") or "")
         if not raw:
+            self.wrapup_error = "收尾调用返回空内容"
             return None
-        candidate, _error = _parse_json(raw)
+        candidate, parse_error = _parse_json(raw)
         if candidate is None:
+            self.wrapup_error = f"收尾提交不是合法 JSON：{parse_error}"
             return None
-        if verify_package_result(candidate, info.manifest, self.read_index):
+        errors = verify_package_result(candidate, info.manifest, self.read_index)
+        if errors:
+            self.wrapup_error = "收尾提交未通过校验：" + "；".join(errors[:3])
+            return None
+        submitted = candidate.get("stop_reason")
+        if submitted != stop:
+            self.wrapup_error = (
+                f"收尾提交的 stop_reason={submitted!r} 与收尾原因 {stop!r} 不一致")
             return None
         return candidate
 
@@ -384,6 +401,7 @@ class PackageAgent:
         ranges = self.read_index.compact()
         if not ranges:
             return failed_shell(self.skill_id, self.snapshot_id, stop, [reason])
+        detail = self.wrapup_error or "收尾提交未通过校验"
         return {
             "skill_id": self.skill_id,
             "snapshot": self.snapshot_id,
@@ -394,7 +412,7 @@ class PackageAgent:
             "conditional_behaviors": [],
             "findings": [],
             "reviews": [],
-            "gaps": [f"预算耗尽（{reason}），收尾提交未通过校验；已读行段见 scope，未覆盖部分需要补充材料。"],
+            "gaps": [f"本包提前终止（{reason}）。{detail}；已读行段见 scope，未覆盖部分需要补充材料。"],
             "stop_reason": stop,
         }
 

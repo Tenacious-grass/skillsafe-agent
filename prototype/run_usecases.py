@@ -403,6 +403,71 @@ def use_case_output_budget() -> list[str]:
     return problems
 
 
+COMPLETE_LOOKING = json.dumps({
+    "scope": "已读完三个文件", "answer": "未发现外发行为。",
+    "evidence": [], "conditional_behaviors": [], "findings": [], "gaps": [], "reviews": [],
+    "stop_reason": "scope_complete",
+}, ensure_ascii=False)
+
+
+def use_case_wrapup_stop_mismatch() -> list[str]:
+    """Draft §5: a wrap-up submission cannot claim scope_complete when the session was cut short."""
+    from agent import PackageAgent
+
+    client = ScriptedClient([
+        {"tool_calls": [{"name": "read_file", "arguments": {"path": "SKILL.md", "start_line": 1, "end_line": 8}}]},
+        {"final": ""},
+        {"final": ""},
+        {"final": COMPLETE_LOOKING},
+    ])
+    agent = PackageAgent(make_store(), client, "A", "A-r1")
+    result = agent.run(INTENT)
+
+    problems: list[str] = []
+    if result["status"] == "complete":
+        problems.append("wrap-up mismatch: contradictory complete report was accepted")
+    if result["stop_reason"] != "service_error":
+        problems.append(f"wrap-up mismatch: stop_reason should stay service_error, got {result['stop_reason']}")
+    if result.get("evidence"):
+        problems.append("wrap-up mismatch: shell must not carry evidence")
+    if "scope_complete" not in " ".join(result.get("gaps") or []):
+        problems.append(f"wrap-up mismatch: gaps do not explain the rejection: {result.get('gaps')}")
+    return problems
+
+
+def use_case_window_source() -> list[str]:
+    """Draft §4: the server-reported window wins over the configured value."""
+    from agent import PackageAgent
+
+    class ReportingClient:
+        def __init__(self, window: int):
+            self._window = window
+
+        def context_window(self) -> int:
+            return self._window
+
+        def chat(self, messages, tools=None, max_tokens=None):
+            return {"role": "assistant", "content": MINIMAL_FINAL}, {"total_tokens": 10, "prompt_tokens": 100}
+
+    problems: list[str] = []
+    store = make_store()
+
+    server_first = PackageAgent(store, ReportingClient(99999), "A", "A-r1",
+                                BudgetConfig(context_window=8000))
+    if server_first.window != 99999:
+        problems.append(f"window source: server value should win over config, got {server_first.window}")
+
+    config_fallback = PackageAgent(store, ReportingClient(0), "A", "A-r1",
+                                   BudgetConfig(context_window=8000))
+    if config_fallback.window != 8000:
+        problems.append(f"window source: config should be used when the server reports nothing, got {config_fallback.window}")
+
+    default_fallback = PackageAgent(store, ReportingClient(0), "A", "A-r1", BudgetConfig())
+    if default_fallback.window != 16000:
+        problems.append(f"window source: default window not applied, got {default_fallback.window}")
+    return problems
+
+
 def use_case_8_direct_read() -> list[str]:
     from pathlib import Path
     from tools import read_file, ToolPathError
@@ -482,6 +547,8 @@ def main() -> int:
     problems += use_case_budget_wrapup()
     problems += use_case_budget_wrapup_fallback()
     problems += use_case_empty_reply_stop()
+    problems += use_case_wrapup_stop_mismatch()
+    problems += use_case_window_source()
     problems += use_case_output_budget()
     problems += use_case_8_direct_read()
 
