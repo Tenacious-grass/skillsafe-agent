@@ -59,6 +59,25 @@ def _can_bind(ip: str) -> bool:
         sock.close()
 
 
+def _pick_window(payload: dict, model: str) -> int:
+    """Context window for `model` from an OpenAI /models payload; 0 when unreported.
+
+    Matches by id first — a multi-model endpoint may report several windows — then
+    falls back to the first entry.
+    """
+    entries = [e for e in (payload.get("data") or []) if isinstance(e, dict)]
+    chosen = next((e for e in entries if e.get("id") == model), None)
+    if chosen is None and entries:
+        chosen = entries[0]
+    if not chosen:
+        return 0
+    for key in ("max_model_len", "context_length", "max_context_length"):
+        value = chosen.get(key)
+        if isinstance(value, int) and value > 0:
+            return value
+    return 0
+
+
 class OpenAIChatClient:
     """OpenAI-compatible client. When config.source_ip is set, bind the local
     source address and disable env-proxy/trust_env — required to bypass a TUN
@@ -106,13 +125,8 @@ class OpenAIChatClient:
             payload = resp.json()
         except Exception:
             return 0
-        for entry in payload.get("data") or []:
-            for key in ("max_model_len", "context_length", "max_context_length"):
-                value = entry.get(key)
-                if isinstance(value, int) and value > 0:
-                    self._window = value
-                    return value
-        return 0
+        self._window = _pick_window(payload, self.model)
+        return self._window
 
     def chat(self, messages: list[dict], tools: list | None = None,
              max_tokens: int | None = None) -> tuple[dict, dict]:

@@ -91,8 +91,11 @@ def verify_package_result(result: dict, manifest: dict, read_index: ReadIndex) -
         errors.append("scope 不能为空，请写一段话概括实际检查的范围")
 
     evidence = result.get("evidence")
-    if not isinstance(evidence, list):
-        return ["evidence must be a list"]
+    evidence_ok = isinstance(evidence, list)
+    if not evidence_ok:
+        # keep collecting the remaining violations: one round of fixes should see all of them
+        errors.append("evidence must be a list")
+        evidence = []
     ids: set = set()
     for ev in evidence:
         if not isinstance(ev, dict):
@@ -128,9 +131,10 @@ def verify_package_result(result: dict, manifest: dict, read_index: ReadIndex) -
                 if ref not in ids:
                     errors.append(f"{section} references unknown evidence id: {ref}")
 
-    _check_refs("findings", result["findings"])
-    _check_refs("reviews", result["reviews"])
-    _check_refs("conditional_behaviors", result["conditional_behaviors"])
+    if evidence_ok:
+        _check_refs("findings", result["findings"])
+        _check_refs("reviews", result["reviews"])
+        _check_refs("conditional_behaviors", result["conditional_behaviors"])
 
     for cb in result.get("conditional_behaviors") or []:
         if isinstance(cb, dict) and cb.get("default_state") not in ("enabled", "disabled", "unknown"):

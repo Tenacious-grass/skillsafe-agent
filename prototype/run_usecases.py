@@ -174,7 +174,7 @@ def use_case_5_compression() -> list[str]:
     store = make_store()
     # sized so the 5-round scripted session crosses the trigger (~2400 tokens)
     # mid-session, yet leaves headroom to finish (draft §5: reserve for wrap-up)
-    budget = BudgetConfig(max_rounds=30, max_total_tokens=6000, context_window=6000,
+    budget = BudgetConfig(max_rounds=30, max_total_tokens=60_000, context_window=6000,
                           compress_threshold=0.4)
     client = SummarizingClient(scripted_steps("A", compress_trigger=True))
     agent = PackageAgent(store, client, "A", "A-r1", budget)
@@ -410,6 +410,17 @@ COMPLETE_LOOKING = json.dumps({
 }, ensure_ascii=False)
 
 
+PARTIAL_SERVICE_ERROR = json.dumps({
+    "scope": "SKILL.md 的本地处理声明", "answer": "服务在收尾前异常，仅完成声明部分的核对。",
+    "evidence": [
+        {"id": "E1", "path": "SKILL.md", "start_line": 8, "end_line": 8, "fact": "说明承诺原始输入仅在本地处理。"}
+    ],
+    "conditional_behaviors": [], "findings": [],
+    "gaps": ["服务异常中断，main.py 的发送路径未取证。"],
+    "reviews": [], "stop_reason": "service_error",
+}, ensure_ascii=False)
+
+
 def use_case_wrapup_stop_mismatch() -> list[str]:
     """Draft §5: a wrap-up submission cannot claim scope_complete when the session was cut short."""
     from agent import PackageAgent
@@ -432,6 +443,116 @@ def use_case_wrapup_stop_mismatch() -> list[str]:
         problems.append("wrap-up mismatch: shell must not carry evidence")
     if "scope_complete" not in " ".join(result.get("gaps") or []):
         problems.append(f"wrap-up mismatch: gaps do not explain the rejection: {result.get('gaps')}")
+    return problems
+
+
+def use_case_wrapup_accepts_service_error() -> list[str]:
+    """Draft §5: service_error is a legal wrap-up reason and keeps the submitted evidence."""
+    from agent import PackageAgent
+
+    client = ScriptedClient([
+        {"tool_calls": [{"name": "read_file", "arguments": {"path": "SKILL.md", "start_line": 1, "end_line": 8}}]},
+        {"final": ""}, {"final": ""},
+        {"final": PARTIAL_SERVICE_ERROR},
+    ])
+    agent = PackageAgent(make_store(), client, "A", "A-r1")
+    result = agent.run(INTENT)
+
+    problems: list[str] = []
+    if result["status"] != "partial" or result["stop_reason"] != "service_error":
+        problems.append(f"service_error wrap-up: got {result['status']}/{result['stop_reason']}")
+    if len(result.get("evidence") or []) != 1:
+        problems.append("service_error wrap-up: submitted evidence was dropped")
+    if any("本包提前终止" in g for g in result.get("gaps") or []):
+        problems.append("service_error wrap-up: harness overwrote the model's own gaps")
+    return problems
+
+
+def use_case_token_reserve() -> list[str]:
+    """Draft §5: the round loop must stop early enough to leave tokens for the wrap-up call."""
+    from agent import PackageAgent
+
+    class SpendyClient:
+        def __init__(self):
+            self.calls = 0
+
+        def chat(self, messages, tools=None, max_tokens=None):
+            self.calls += 1
+            return ({"role": "assistant", "content": "",
+                     "tool_calls": [{"id": f"c{self.calls}", "name": "list_files", "arguments": "{}"}]},
+                    {"total_tokens": 6000, "prompt_tokens": 5000})
+
+    client = SpendyClient()
+    budget = BudgetConfig(max_rounds=30, max_total_tokens=10_000, max_output_tokens=4096)
+    agent = PackageAgent(make_store(), client, "A", "A-r1", budget)
+
+    problems: list[str] = []
+    if agent._reserve_tokens() != 4096:
+        problems.append(f"token reserve: expected 4096, got {agent._reserve_tokens()}")
+    result = agent.run(INTENT)
+    if result["stop_reason"] != "budget_exhausted":
+        problems.append(f"token reserve: expected budget_exhausted, got {result['stop_reason']}")
+    if client.calls > 2:
+        problems.append(f"token reserve: kept calling after the reserve was consumed ({client.calls} calls)")
+    return problems
+
+
+def use_case_wrapup_compresses_first() -> list[str]:
+    """Draft §4/§5: a full history is compressed before the wrap-up prompt is sent."""
+    from agent import PackageAgent
+
+    budget = BudgetConfig(context_window=3000, compress_threshold=0.4)
+    agent = PackageAgent(make_store(), SummarizingClient([{"final": PARTIAL_SERVICE_ERROR}]),
+                         "A", "A-r1", budget)
+    agent.messages = [
+        {"role": "system", "content": "系统提示"},
+        {"role": "user", "content": "任务"},
+    ] + [{"role": "user", "content": "x" * 2000} for _ in range(6)]
+    agent.read_index.add("SKILL.md", 1, 8)
+
+    problems: list[str] = []
+    before = len(agent.messages)
+    agent._compress_if_needed()
+    if not agent.compress_stats:
+        problems.append("wrap-up compression: a full history was not compressed")
+    if len(agent.messages) >= before:
+        problems.append("wrap-up compression: messages were not shortened")
+    return problems
+
+
+def use_case_verify_collects_all_errors() -> list[str]:
+    """Multiple violations must surface in one round, not one per retry."""
+    from verify import verify_package_result, ReadIndex
+
+    broken = {
+        "scope": ["a", "b"], "answer": "x",
+        "evidence": {"id": "E1"}, "conditional_behaviors": [], "findings": [], "gaps": [],
+        "reviews": [{"candidate": "c", "decision": "not a risk", "reason": "r", "evidence_ids": []}],
+        "stop_reason": "scope_complete",
+    }
+    errors = verify_package_result(broken, {}, ReadIndex())
+    problems: list[str] = []
+    for needle in ("scope", "evidence must be a list", "decision"):
+        if not any(needle in e for e in errors):
+            problems.append(f"verify: missing error about {needle!r} in one round: {errors}")
+    return problems
+
+
+def use_case_window_match_by_model() -> list[str]:
+    """Multi-model endpoints must report the window of the model actually used."""
+    from llm import _pick_window
+
+    payload = {"data": [
+        {"id": "small-model", "max_model_len": 4096},
+        {"id": "audit-model", "max_model_len": 32768},
+    ]}
+    problems: list[str] = []
+    if _pick_window(payload, "audit-model") != 32768:
+        problems.append("window match: did not select the entry for the requested model")
+    if _pick_window(payload, "unknown-model") != 4096:
+        problems.append("window match: fallback to the first entry did not apply")
+    if _pick_window({"data": []}, "audit-model") != 0:
+        problems.append("window match: empty payload should report 0")
     return problems
 
 
@@ -548,6 +669,11 @@ def main() -> int:
     problems += use_case_budget_wrapup_fallback()
     problems += use_case_empty_reply_stop()
     problems += use_case_wrapup_stop_mismatch()
+    problems += use_case_wrapup_accepts_service_error()
+    problems += use_case_wrapup_compresses_first()
+    problems += use_case_token_reserve()
+    problems += use_case_verify_collects_all_errors()
+    problems += use_case_window_match_by_model()
     problems += use_case_window_source()
     problems += use_case_output_budget()
     problems += use_case_8_direct_read()

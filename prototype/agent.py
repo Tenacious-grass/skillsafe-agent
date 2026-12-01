@@ -80,6 +80,10 @@ EMPTY_REPLY_NUDGE = (
     "本轮没有收到任何内容。请继续：需要材料就调用工具，信息已足够就直接提交最终 JSON。"
 )
 
+# draft §5: only these reasons may trigger a wrap-up call, and the submission
+# must report the same one — never scope_complete.
+WRAPUP_TRIGGERS = ("budget_exhausted", "service_error")
+
 TOOL_SYNTAX_HINT = (
     "工具调用格式不完整。必须严格使用：<tool_call {\"name\": \"工具名\", \"arguments\": {...}} </tool_call "
     "（以 </tool_call 结尾）。请重新输出完整的工具调用块，或直接输出最终 JSON。"
@@ -173,6 +177,24 @@ class PackageAgent:
         return max(self.budget.min_output_tokens,
                    min(self.budget.max_output_tokens, room))
 
+    def _reserve_tokens(self) -> int:
+        """Tokens kept back so the wrap-up call is not starved (draft §5 预留)."""
+        return min(self.budget.max_output_tokens, max(1, self.budget.max_total_tokens // 2))
+
+    def _compress_if_needed(self) -> None:
+        """Draft §4: the wrap-up prompt must fit the window too, so compress first."""
+        if not should_compress(self.messages, self.window, self.budget.compress_threshold,
+                               used_tokens=self._used_tokens()):
+            return
+        try:
+            self.messages, stats = compress_messages(self.messages, self.client, self.read_index)
+        except Exception:
+            return
+        if stats.get("compressed"):
+            self.compress_stats.append(stats)
+            self.prompt_tokens = 0
+            self.counted = 0
+
     # ------------------------------------------------------------------ context
 
     def _first_user_message(self, intent: dict) -> str:
@@ -253,18 +275,7 @@ class PackageAgent:
                 rounds += 1
 
                 # context compression before the next model call (draft §4)
-                if should_compress(self.messages, self.window, self.budget.compress_threshold,
-                                   used_tokens=self._used_tokens()):
-                    try:
-                        self.messages, stats = compress_messages(
-                            self.messages, self.client, self.read_index)
-                        if stats.get("compressed"):
-                            self.compress_stats.append(stats)
-                            self.prompt_tokens = 0
-                            self.counted = 0
-                    except Exception:
-                        # compression failure must not kill the session; retry next round
-                        pass
+                self._compress_if_needed()
 
                 max_out = self._output_budget()
                 try:
@@ -278,7 +289,7 @@ class PackageAgent:
                 self.usage_total += usage.get("total_tokens", 0)
                 self.counted = len(self.messages)
                 self.prompt_tokens = usage.get("prompt_tokens") or estimate_history_tokens(self.messages)
-                if self.usage_total > self.budget.max_total_tokens:
+                if self.usage_total > self.budget.max_total_tokens - self._reserve_tokens():
                     return self._conclude("budget_exhausted", "token 预算耗尽", info)
 
                 tool_calls = msg.get("tool_calls")
@@ -339,6 +350,8 @@ class PackageAgent:
     def _conclude(self, stop: str, reason: str, info: SnapshotInfo) -> dict:
         """Spend the reserved call on a partial submission before falling back to a shell."""
         if self.read_index.read_paths():
+            # a history that already fills the window would get the wrap-up request rejected
+            self._compress_if_needed()
             candidate = self._wrapup(stop, reason, info)
             if candidate is not None:
                 result = self._accept(candidate)
@@ -380,7 +393,7 @@ class PackageAgent:
             self.wrapup_error = "收尾提交未通过校验：" + "；".join(errors[:3])
             return None
         submitted = candidate.get("stop_reason")
-        if submitted != stop:
+        if submitted not in WRAPUP_TRIGGERS or submitted != stop:
             self.wrapup_error = (
                 f"收尾提交的 stop_reason={submitted!r} 与收尾原因 {stop!r} 不一致")
             return None
