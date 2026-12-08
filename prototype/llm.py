@@ -75,6 +75,13 @@ def _pick_window(payload: dict, model: str) -> int:
         value = chosen.get(key)
         if isinstance(value, int) and value > 0:
             return value
+    # llama.cpp reports the loaded context in meta.n_ctx (n_ctx_train is the
+    # training maximum, not what the server actually allocated).
+    meta = chosen.get("meta")
+    if isinstance(meta, dict):
+        value = meta.get("n_ctx")
+        if isinstance(value, int) and value > 0:
+            return value
     return 0
 
 

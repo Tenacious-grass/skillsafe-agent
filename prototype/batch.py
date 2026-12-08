@@ -2,6 +2,7 @@
 comparison metrics (§8 并发对照)."""
 from __future__ import annotations
 
+import os
 import threading
 import time
 
@@ -15,10 +16,12 @@ class BatchRunner:
     每个 PackageAgent 的 client 由 client_factory(skill_id) 提供：脚本模式下按包发放
     独立 ScriptedClient，真实模式下可共享同一客户端实例。"""
 
-    def __init__(self, store: SnapshotStore, client_factory, budget=None, package_concurrency: int = 1):
+    def __init__(self, store: SnapshotStore, client_factory, budget=None, package_concurrency: int = 1,
+                 trace_dir: str | None = None):
         self.store = store
         self.client_factory = client_factory  # callable(skill_id) -> client
         self.budget = budget
+        self.trace_dir = trace_dir  # draft §3: 每包逐轮消息留档
         if package_concurrency not in (1, 2):
             raise ValueError("package_concurrency supports 1 (serial baseline) or 2")
         self.package_concurrency = package_concurrency
@@ -39,9 +42,13 @@ class BatchRunner:
 
     def _run_one(self, intent: dict, entry: dict) -> dict:
         skill_id, snapshot_id = entry.get("skill_id"), entry.get("snapshot")
+        trace_path = None
+        if self.trace_dir and skill_id and snapshot_id:
+            trace_path = os.path.join(self.trace_dir, f"{skill_id}-{snapshot_id}.trace.json")
         try:
             self.store.get(snapshot_id)
-            agent = PackageAgent(self.store, self.client_factory(skill_id), skill_id, snapshot_id, self.budget)
+            agent = PackageAgent(self.store, self.client_factory(skill_id), skill_id, snapshot_id,
+                                 self.budget, trace_path=trace_path)
             return agent.run(intent)
         except SnapshotError as exc:
             return failed_shell(skill_id, snapshot_id, "unreadable_package", [f"送检目录不可用：{exc}"])

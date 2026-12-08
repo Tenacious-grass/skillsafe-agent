@@ -67,6 +67,9 @@ REQUIRED_FIELDS = [
 # draft §5/§6: reviews[].decision is bound to these four values, no synonyms
 REVIEW_DECISIONS = ("保留", "修正", "排除", "待确认")
 
+# draft §6: category is one of the nine codes or "other"; null was retired
+FINDING_CATEGORIES = tuple(f"T0{i}" for i in range(1, 10)) + ("other",)
+
 
 def verify_package_result(result: dict, manifest: dict, read_index: ReadIndex) -> list[str]:
     """Validate the model-submitted single-package JSON (draft §5/§6). Returns list of errors."""
@@ -148,9 +151,24 @@ def verify_package_result(result: dict, manifest: dict, read_index: ReadIndex) -
             errors.append(
                 f"reviews[].decision 取值无效: {decision!r}；只能是 {'、'.join(REVIEW_DECISIONS)}")
 
+    for fd in result.get("findings") or []:
+        if not isinstance(fd, dict):
+            continue
+        category = fd.get("category")
+        if category not in FINDING_CATEGORIES:
+            errors.append(
+                f"findings[].category 取值无效: {category!r}；只能是 T01–T09 或 other，不接受 null")
+
     for key in ("gaps",):
-        if not isinstance(result.get(key), list):
+        gaps = result.get(key)
+        if not isinstance(gaps, list):
             errors.append(f"{key} must be a list")
+            continue
+        for i, gap in enumerate(gaps):
+            if not isinstance(gap, str):
+                errors.append(
+                    f"gaps[{i}] 必须是字符串（一段话），不能是 {type(gap).__name__}；"
+                    "请把缺什么和影响写在同一句里")
 
     status = result.get("status")
     if status is not None and status in ALLOWED_STOP_REASONS:

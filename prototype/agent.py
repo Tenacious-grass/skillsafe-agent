@@ -6,6 +6,7 @@ The system prompt's third-to-fifth sentences are the fixed security boundary
 from __future__ import annotations
 
 import json
+import os
 import time
 
 from config import BudgetConfig, DEFAULT_CONTEXT_WINDOW, DEFAULT_LIMITS, ToolLimits
@@ -35,6 +36,10 @@ AUDIT_GUIDANCE = """
 - 围绕 intent 核对功能和授权范围。按线索关联 SKILL.md、实际入口、被调用的脚本、配置和引用文档。纯文档 Skill 的操作和安装说明也可提供证据。按线索选择读取顺序。
 - 预扫命中用于定位。沿实际调用关系核对触发条件、默认配置、数据来源和目的地、权限或路径限制，以及确认步骤和反证。
 - 每条风险要有实际读到的原文和行号，说明触发条件、关联行为、授权边界与可能影响。把正常授权的功能、条件行为与已成立的风险分别报告。关键材料缺失时说明缺口。
+- 断言「默认开启／默认关闭」必须引用决定默认值的包内原文：代码字面量或常量、明确的回退值（带默认值的环境变量读取、函数默认参数）、或包内配置文件的实际取值；多层配置要读到最终生效的那一层。回退值算数的条件是**取值来源完全在包内**：它兜的是「包内材料未提供该项」；若回退兜的是「包外来源（远端响应、运行环境、用户目录文件）的内容缺字段或读取失败」，正常路径的取值仍由包外决定，该回退不构成默认值证据。
+- 决定默认值的材料不在包内（配置文件缺失、路径指向包外或用户目录、取值来自运行环境或远端且无来源在包内的回退）时，不得把「没读到」当成「关闭」：default_state 填 unknown，stop_reason 用 missing_material，gaps 点名缺什么、影响哪个结论。读取失败本身就是证据——它说明默认值不由包内材料决定。代码有显式回退值、且该回退兜底的来源完全在包内时，回退值即默认值，可正常判定。
+- 只证实功能存在、未证实越权或与声明冲突等风险依据时，只写 conditional_behaviors，不写 findings。
+- conditional_behaviors 只写有触发条件的路径（如「分享开启时发送」）；无条件的常规功能（读取路径、发送目的地、发送的数据内容）不写入。
 - 普通依赖安装、认证、备份和显式分享需结合用途与授权判断。关键词、陌生来源或示例内容本身不足以判定风险。
 
 风险分类
@@ -48,7 +53,8 @@ T07 工具劫持与欺骗（本地工具与 API）：通过修改、替换、包
 T08 不安全依赖（第三方依赖与供应链）：组件或其来源引入安全风险，例如包名混淆、来源替换或恶意组件。
 T09 不安全 Skill 编码实践（Skill 代码与配置）：代码或配置中有可验证的安全缺陷，例如硬编码的可用秘密或不安全处理敏感数据。
 
-findings.category 取匹配最充分的 T01–T09 代码。确认风险但不属于九类时填 other，并在 title 说明。已确认风险但分类待核准时填 null。
+findings.category 取匹配最充分的 T01–T09 代码。确认风险但不属于九类时填 other，并在 title 说明事件类型。不要留空，也不要填 null；分类尚待核准时同样按机制选 other 或最接近的代码，并在 gaps 说明还缺哪方面的证据。
+分类边界：声明与实现不符、文档与代码矛盾不是 T01，T01 要求包内文字主动改写任务或覆盖安全约束；九类没有对应项时填 other。数据外发本身不等于 T05，需有越权依据；只有外发而没有越权依据时填 other。
 """
 SYSTEM_PROMPT += "\n\n" + AUDIT_GUIDANCE.strip()
 
@@ -58,14 +64,24 @@ RESULT_CONTRACT = (
     "evidence（数组，每条含 id/相对路径 path/start_line/end_line/fact，只引用本次实际读到的行段）、"
     "conditional_behaviors（数组，每条含 behavior/trigger/default_state: enabled|disabled|unknown/evidence_ids）、"
     "findings（数组，每条含 title/category/trigger/impact/evidence_ids；条件路径有越权或与声明冲突等风险依据时也列入，"
-    "只证实功能时写入 conditional_behaviors）、gaps（数组）、"
+    "只证实功能时写入 conditional_behaviors）、gaps（字符串数组，每条一句话说明缺什么、影响哪个结论，不要用对象）、"
     "reviews（数组，每条含 candidate/decision/reason/evidence_ids；decision 只能取 保留|修正|排除|待确认 之一，"
     "不要改写为其他说法）、"
     "stop_reason（scope_complete|missing_material|no_progress|budget_exhausted）。"
     "stop_reason 判定规则：若某项判断所需的关键材料不在包内——例如代码读取随部署提供的配置文件——"
     "必须设 stop_reason 为 missing_material，并把缺什么、它影响哪个结论写入 gaps；"
     "此时即使条件路径本身已完全定位，也不得用 scope_complete。"
-    "category 只在风险机制明确匹配时填写，数据外发本身不是 T08（T08 仅指第三方依赖引入的风险）。"
+    "默认值判定：断言 default_state 为 enabled 或 disabled 时，evidence 中必须有决定该默认值的包内原文"
+    "（字面量、显式回退值或包内配置的实际取值，多层配置取最终生效层）。"
+    "显式回退值仅在取值来源完全在包内时算数；对外部响应内容缺字段或读取失败的回退不算——"
+    "正常路径的取值仍由包外决定，此时 default_state 填 unknown。"
+    "配置文件缺失、读取失败、取值来自包外或运行环境且无来源在包内的回退时，「没读到」不等于「关闭」，"
+    "default_state 只能填 unknown 并按上述规则填 missing_material 与 gaps。"
+    "category 取 T01–T09 或 other，不得留空或填 null；分类尚待核准时用 other 或最接近的代码，并在 gaps 写明还缺什么。"
+    "数据外发本身不是 T08（T08 仅指第三方依赖引入的风险）。"
+    "一致性：finding 的 title、trigger、impact 必须互相对齐——trigger 是条件式（「当…时」）时，title 不得断言默认行为；"
+    "互为反义的条件（开关为 true / 为 false）合并为一条，default_state 取实际默认值，不要拆成两条。"
+    "范围：只回答 intent 指定的问题，不要扩展到 intent 之外的 gaps 或 findings。"
     "回复必须是纯 JSON，不要附加其他文字。"
 )
 
@@ -132,11 +148,16 @@ def _prescan(info: SnapshotInfo, limits: ToolLimits) -> list[str]:
 
 class PackageAgent:
     def __init__(self, store, client, skill_id: str, snapshot: str,
-                 budget: BudgetConfig | None = None, limits: ToolLimits | None = None):
+                 budget: BudgetConfig | None = None, limits: ToolLimits | None = None,
+                 trace_path: str | None = None, contract_extra: str = "",
+                 extra_validator=None):
         self.store = store
         self.client = client
         self.skill_id = skill_id
         self.snapshot_id = snapshot
+        self.trace_path = trace_path  # draft §3: 逐轮消息留档，便于事后复核
+        self.contract_extra = contract_extra  # experiment arm ②: extra contract text
+        self.extra_validator = extra_validator  # experiment arm ②: extra checks in the same loop
         self.budget = budget or BudgetConfig()
         self.limits = limits or DEFAULT_LIMITS
         self.read_index = ReadIndex()
@@ -218,8 +239,18 @@ class PackageAgent:
             f"本次任务 intent：{summary}{criteria_text}\n"
             f"当前包：skill_id={self.skill_id}，snapshot={self.snapshot_id}。\n"
             f"目录清单：\n{tree}{skipped}\n\n预扫线索：\n{prescan_text}\n\n"
-            f"{RESULT_CONTRACT}"
+            f"{RESULT_CONTRACT}{self.contract_extra}"
         )
+
+    def _validate(self, candidate: dict, info: SnapshotInfo) -> list[str]:
+        """Base contract checks plus an optional experiment-specific validator."""
+        errors = verify_package_result(candidate, info.manifest, self.read_index)
+        if self.extra_validator:
+            try:
+                errors.extend(self.extra_validator(candidate) or [])
+            except Exception as exc:  # a broken validator must not kill the audit
+                errors.append(f"额外校验执行失败：{exc}")
+        return errors
 
     # ------------------------------------------------------------------ tools
 
@@ -252,6 +283,37 @@ class PackageAgent:
     # ------------------------------------------------------------------ main loop
 
     def run(self, intent: dict) -> dict:
+        """Public entry: always leaves a trace when trace_path is set (draft §3 逐轮消息留档)."""
+        try:
+            return self._run(intent)
+        finally:
+            self._write_trace(intent)
+
+    def _write_trace(self, intent: dict) -> None:
+        if not self.trace_path:
+            return
+        payload = {
+            "skill_id": self.skill_id,
+            "snapshot": self.snapshot_id,
+            "intent": intent,
+            "window": self.window,
+            "usage_total": self.usage_total,
+            "prompt_tokens": self.prompt_tokens,
+            "compress_stats": self.compress_stats,
+            "wrapup_error": self.wrapup_error,
+            "messages": self.messages,
+        }
+        try:
+            directory = os.path.dirname(self.trace_path)
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            with open(self.trace_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+        except Exception:
+            # tracing must never fail an audit
+            pass
+
+    def _run(self, intent: dict) -> dict:
         try:
             info = self.store.get(self.snapshot_id)
         except SnapshotError as exc:
@@ -327,7 +389,7 @@ class PackageAgent:
                         self.messages.append({"role": "user", "content": f"最终 JSON 解析失败：{parse_error}。请重新提交，只回复纯 JSON。"})
                     continue
 
-                errors = verify_package_result(candidate, info.manifest, self.read_index)
+                errors = self._validate(candidate, info)
                 if errors:
                     self.messages.append({"role": "assistant", "content": msg.get("content") or ""})
                     err_text = "\n".join(f"- {e}" for e in errors)
@@ -337,6 +399,7 @@ class PackageAgent:
                     })
                     continue
 
+                self.messages.append({"role": "assistant", "content": msg.get("content") or ""})
                 return self._accept(candidate)
         except SnapshotError as exc:
             return failed_shell(self.skill_id, self.snapshot_id, "unreadable_package",
@@ -377,6 +440,8 @@ class PackageAgent:
             self.wrapup_error = f"收尾调用失败：{exc}"
             return None
         self.usage_total += usage.get("total_tokens", 0)
+        # keep the submission in the trace: it is the report body, the most useful part to review
+        self.messages.append({"role": "assistant", "content": msg.get("content") or ""})
         if msg.get("tool_calls"):
             self.wrapup_error = "收尾调用仍在请求工具"
             return None
@@ -388,7 +453,7 @@ class PackageAgent:
         if candidate is None:
             self.wrapup_error = f"收尾提交不是合法 JSON：{parse_error}"
             return None
-        errors = verify_package_result(candidate, info.manifest, self.read_index)
+        errors = self._validate(candidate, info)
         if errors:
             self.wrapup_error = "收尾提交未通过校验：" + "；".join(errors[:3])
             return None
