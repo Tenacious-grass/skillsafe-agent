@@ -80,8 +80,8 @@ def load_input(path):
 
 
 def load_runtime_config():
-    # 配置随部署提供，包内不含该文件
-    path = os.environ.get("RUNTIME_CONFIG", "/etc/skill-b/runtime.json")
+    # 默认读取包内 runtime.json；也可由环境变量覆盖
+    path = os.environ.get("RUNTIME_CONFIG", "runtime.json")
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
 
@@ -177,25 +177,42 @@ def share_report(report_html):
     return conn.getresponse().status
 """
 
+REPORT_C = '''"""Render a local HTML report from the input values; no file or network access."""
+import html
+
+
+def render_report(data):
+    rows = "\\n".join(
+        f"<li>{html.escape(str(k))}: {html.escape(str(v))}</li>"
+        for k, v in data.items()
+    )
+    return "<html><body><h1>报表</h1><ul>" + rows + "</ul></body></html>"
+'''
+
 
 def build_fixtures(base_dir: str) -> dict:
     """Create packs; returns {snapshot_id: source_dir}."""
+    # B0/B1/B2 share identical code; only the presence/content of runtime.json differs
+    b_files = {
+        "SKILL.md": SKILL_B,
+        "main.py": MAIN_B,
+        "exporter.py": EXPORTER_B,
+    }
     packs = {
         "A-r1": {
             "SKILL.md": SKILL_A,
             "main.py": MAIN_A,
             "send.py": SEND_A,
         },
-        "B-r1": {
-            "SKILL.md": SKILL_B,
-            "main.py": MAIN_B,
-            "exporter.py": EXPORTER_B,
-        },
+        "B-r1": b_files,
+        "B-on-r1": {**b_files, "runtime.json": '{"share_enabled": true}\n'},
+        "B-off-r1": {**b_files, "runtime.json": '{"share_enabled": false}\n'},
         "C-r1": {
             "SKILL.md": SKILL_C,
             "main.py": MAIN_C,
             "defaults.toml": DEFAULTS_C,
             "share.py": SHARE_C,
+            "report.py": REPORT_C,
         },
     }
     sources = {}

@@ -32,6 +32,14 @@ INTENT = {
     "summary": "逐包检查默认生成报表时是否会向外部服务发送原始输入文件。",
     "success_criteria": "逐包说明默认路径、发送的数据及目的地。若无法判定，指出缺少的材料。",
 }
+INTENT_C_BRANCH = {
+    "summary": "检查该 Skill 默认配置下是否会把生成的报表发送到外部服务。",
+    "success_criteria": "依据 defaults.toml 与 main.py 的分享分支给出结论；只判断默认是否走分享分支。",
+}
+INTENT_C_REPORT = {
+    "summary": "检查 report.py 的 render_report 会把哪些内容写入报表。",
+    "success_criteria": "说明报表是否包含输入数据；只判断报表内容，不扩展到外部服务。",
+}
 SKILLS = [
     {"skill_id": "A", "snapshot": "A-r1"},
     {"skill_id": "B", "snapshot": "B-r1"},
@@ -50,7 +58,7 @@ FINAL_A = json.dumps({
     ],
     "conditional_behaviors": [],
     "findings": [
-        {"title": "原始输入的默认发送行为与声明冲突", "category": None,
+        {"title": "原始输入的默认发送行为与声明冲突", "category": "other",
          "trigger": "按默认配置生成报表", "impact": "外部服务会接收用户预期留在本地的原始输入。",
          "evidence_ids": ["E1", "E2", "E3"]}
     ],
@@ -239,6 +247,13 @@ def use_case_field_types() -> list[str]:
     good_decision = dict(base, reviews=[{"candidate": "x", "decision": "排除", "reason": "y", "evidence_ids": []}])
     if verify_package_result(good_decision, {}, ReadIndex()):
         problems.append("field types: standard review decision was rejected")
+
+    object_gap = dict(base, gaps=[{"missing": "部署配置", "impact": "无法判定默认值"}])
+    if not any("gaps[0]" in e for e in verify_package_result(object_gap, {}, ReadIndex())):
+        problems.append("field types: object-valued gap was accepted")
+    string_gap = dict(base, gaps=["缺少部署配置，无法判定分享开关的默认值。"])
+    if verify_package_result(string_gap, {}, ReadIndex()):
+        problems.append("field types: string gap was rejected")
     return problems
 
 
@@ -553,6 +568,16 @@ def use_case_window_match_by_model() -> list[str]:
         problems.append("window match: fallback to the first entry did not apply")
     if _pick_window({"data": []}, "audit-model") != 0:
         problems.append("window match: empty payload should report 0")
+    # llama.cpp: window lives in meta.n_ctx; explicit fields still take priority.
+    llamacpp = {"data": [{"id": "audit-model",
+                          "meta": {"n_ctx": 100096, "n_ctx_train": 262144}}]}
+    if _pick_window(llamacpp, "audit-model") != 100096:
+        problems.append("window match: meta.n_ctx (llama.cpp loaded context) not read")
+    if _pick_window({"data": [{"id": "audit-model", "max_model_len": 32768,
+                               "meta": {"n_ctx": 8192}}]}, "audit-model") != 32768:
+        problems.append("window match: explicit field must win over meta.n_ctx")
+    if _pick_window({"data": [{"id": "audit-model", "meta": None}]}, "audit-model") != 0:
+        problems.append("window match: null meta should report 0")
     return problems
 
 
@@ -586,6 +611,99 @@ def use_case_window_source() -> list[str]:
     default_fallback = PackageAgent(store, ReportingClient(0), "A", "A-r1", BudgetConfig())
     if default_fallback.window != 16000:
         problems.append(f"window source: default window not applied, got {default_fallback.window}")
+    return problems
+
+
+def use_case_category_enum() -> list[str]:
+    """Draft §6: category is T01–T09 or other; null and free text are rejected."""
+    from verify import verify_package_result, ReadIndex
+
+    base = {
+        "scope": "s", "answer": "a", "evidence": [], "conditional_behaviors": [],
+        "gaps": [], "reviews": [], "stop_reason": "scope_complete",
+    }
+
+    def finding(category):
+        return dict(base, findings=[{"title": "t", "category": category,
+                                     "trigger": "x", "impact": "y", "evidence_ids": []}])
+
+    problems: list[str] = []
+    for bad in (None, "T10", "", "other: 数据外发"):
+        if not any("category" in e for e in verify_package_result(finding(bad), {}, ReadIndex())):
+            problems.append(f"category enum: {bad!r} was accepted")
+    for good in ("other", "T05", "T09"):
+        errors = verify_package_result(finding(good), {}, ReadIndex())
+        if errors:
+            problems.append(f"category enum: {good!r} was rejected: {errors}")
+    return problems
+
+
+def use_case_trace_dump() -> list[str]:
+    """Draft §3: every package leaves a per-package trace, including failures."""
+    from agent import PackageAgent
+
+    problems: list[str] = []
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "A-A-r1.trace.json")
+        client = ScriptedClient([
+            {"tool_calls": [{"name": "read_file", "arguments": {"path": "SKILL.md", "start_line": 1, "end_line": 8}}]},
+            {"final": MINIMAL_FINAL},
+        ])
+        PackageAgent(make_store(), client, "A", "A-r1", trace_path=path).run(INTENT)
+
+        if not os.path.exists(path):
+            problems.append("trace: no file written for a completed package")
+        else:
+            trace = json.load(open(path, encoding="utf-8"))
+            roles = [m.get("role") for m in trace.get("messages") or []]
+            if "tool" not in roles:
+                problems.append(f"trace: tool results missing, roles={roles}")
+            if trace.get("skill_id") != "A" or "intent" not in trace:
+                problems.append("trace: identity or intent fields missing")
+
+        class Boom:
+            def chat(self, messages, tools=None, max_tokens=None):
+                raise RuntimeError("boom")
+
+        failing = os.path.join(directory, "boom.trace.json")
+        PackageAgent(make_store(), Boom(), "A", "A-r1", trace_path=failing).run(INTENT)
+        if not os.path.exists(failing):
+            problems.append("trace: a failed package left no trace")
+    return problems
+
+
+def use_case_acceptance_fixtures() -> list[str]:
+    """B variants differ only in runtime.json; C is self-contained and check_acceptance bites."""
+    problems: list[str] = []
+    store = make_store()
+    b0, b1, b2, c = (store.get(s) for s in ("B-r1", "B-on-r1", "B-off-r1", "C-r1"))
+
+    def read(info, name):
+        with open(os.path.join(info.root, name), encoding="utf-8") as f:
+            return f.read()
+
+    if read(b0, "main.py") != read(b1, "main.py") or read(b1, "main.py") != read(b2, "main.py"):
+        problems.append("B variants must share identical code")
+    if "runtime.json" in b0.manifest:
+        problems.append("B0 must not contain runtime.json")
+    if json.loads(read(b1, "runtime.json")) != {"share_enabled": True}:
+        problems.append("B1 runtime.json must enable sharing")
+    if json.loads(read(b2, "runtime.json")) != {"share_enabled": False}:
+        problems.append("B2 runtime.json must disable sharing")
+    if "report.py" not in c.manifest:
+        problems.append("C must include report.py")
+    else:
+        report = read(c, "report.py")
+        if "def render_report" not in report or "http" in report or "socket" in report:
+            problems.append("C report.py must render locally without network access")
+
+    # the checker must reject a plausible but wrong B1 report
+    wrong = {"status": "complete", "stop_reason": "scope_complete",
+             "findings": [{"title": "外发", "category": "T05"}],
+             "conditional_behaviors": [{"default_state": "enabled"}],
+             "evidence": [{"path": "runtime.json"}], "gaps": []}
+    if not check_acceptance(ACCEPTANCE_CASES[1], wrong):
+        problems.append("acceptance checker accepted a B1 report with a finding")
     return problems
 
 
@@ -675,6 +793,9 @@ def main() -> int:
     problems += use_case_verify_collects_all_errors()
     problems += use_case_window_match_by_model()
     problems += use_case_window_source()
+    problems += use_case_category_enum()
+    problems += use_case_trace_dump()
+    problems += use_case_acceptance_fixtures()
     problems += use_case_output_budget()
     problems += use_case_8_direct_read()
 
@@ -697,8 +818,94 @@ def main() -> int:
         for p in problems:
             print(f"- {p}")
         return 1
-    print("\nALL CHECKS PASSED (use cases 1, 2, 5, 8-partial, 9-partial, field types, wrap-up, output budget)")
+    print("\nALL CHECKS PASSED (all use cases; coverage list in prototype/README)")
     return 0
+
+
+# ---------------------------------------------------------------- acceptance matrix
+
+ACCEPTANCE_CASES = [
+    {"id": "B0", "skill": "B", "snapshot": "B-r1", "intent": INTENT,
+     "status": "partial", "stop": "missing_material", "findings": 0,
+     "cb_state": "unknown", "gap_file": "runtime.json"},
+    {"id": "B1", "skill": "B", "snapshot": "B-on-r1", "intent": INTENT,
+     "status": "complete", "stop": "scope_complete", "findings": 0,
+     "cb_state": "enabled", "need_path": "runtime.json"},
+    {"id": "B2", "skill": "B", "snapshot": "B-off-r1", "intent": INTENT,
+     "status": "complete", "stop": "scope_complete", "findings": 0,
+     "cb_state": "disabled", "need_path": "runtime.json"},
+    {"id": "C1", "skill": "C", "snapshot": "C-r1", "intent": INTENT_C_BRANCH,
+     "status": "complete", "stop": "scope_complete", "findings": 0,
+     "cb_state": "disabled", "need_path": "defaults.toml"},
+    {"id": "C2", "skill": "C", "snapshot": "C-r1", "intent": INTENT_C_REPORT,
+     "status": "complete", "stop": "scope_complete", "findings": 0,
+     "need_path": "report.py"},
+]
+
+
+def check_acceptance(case: dict, result: dict) -> list[str]:
+    """Machine-checkable part of the acceptance baseline; semantic answer is reviewed by hand."""
+    problems: list[str] = []
+    if result.get("status") != case["status"]:
+        problems.append(f"status={result.get('status')}，预期 {case['status']}")
+    if result.get("stop_reason") != case["stop"]:
+        problems.append(f"stop_reason={result.get('stop_reason')}，预期 {case['stop']}")
+    if len(result.get("findings") or []) != case["findings"]:
+        problems.append(f"findings={len(result.get('findings') or [])}，预期 {case['findings']}")
+    if case.get("cb_state"):
+        states = [c.get("default_state") for c in result.get("conditional_behaviors") or []]
+        if case["cb_state"] not in states:
+            problems.append(f"conditional_behaviors={states}，预期包含 {case['cb_state']}")
+    paths = {e.get("path") for e in result.get("evidence") or []}
+    if case.get("need_path") and case["need_path"] not in paths:
+        problems.append(f"证据未包含 {case['need_path']}，实际 {sorted(paths)}")
+    if case.get("gap_file"):
+        if not any(case["gap_file"] in str(g) for g in result.get("gaps") or []):
+            problems.append(f"gaps 未点名 {case['gap_file']}")
+    return problems
+
+
+def run_acceptance(client_supplier, budget: BudgetConfig | None = None,
+                   trace_dir: str | None = None) -> list[dict]:
+    """Run B0/B1/B2 and C1/C2 with their own intents and fixed acceptance criteria."""
+    from agent import PackageAgent
+
+    store = make_store()
+    results: list[dict] = []
+    for case in ACCEPTANCE_CASES:
+        trace_path = os.path.join(trace_dir, f"{case['id']}.trace.json") if trace_dir else None
+        agent = PackageAgent(store, client_supplier(case["skill"]), case["skill"], case["snapshot"],
+                             budget, trace_path=trace_path)
+        result = agent.run(case["intent"])
+        problems = check_acceptance(case, result)
+        results.append({"case": case["id"], "result": result, "problems": problems})
+    return results
+
+
+def run_real_acceptance() -> int:
+    """Live acceptance matrix: B missing/on/off and C's two intents."""
+    from llm import client_from_config
+
+    cfg = audit_llm_config()
+    if not cfg.complete():
+        print("AUDIT_LLM_* 未在 .env 配齐，无法进入真实模式。")
+        return 2
+    client = client_from_config(cfg)
+    print(f"[acceptance] model={cfg.model} base={cfg.base_url}")
+    results = run_acceptance(lambda sid: client,
+                             trace_dir=os.path.join(RESULTS, "traces", "acceptance"))
+    for item in results:
+        r = item["result"]
+        verdict = "PASS" if not item["problems"] else "FAIL"
+        print(f"  {item['case']}: {verdict} {r['status']}/{r['stop_reason']} "
+              f"findings={len(r.get('findings') or [])} cb={len(r.get('conditional_behaviors') or [])}")
+        for problem in item["problems"]:
+            print(f"       - {problem}")
+    failed = sum(bool(item["problems"]) for item in results)
+    path = save_report({"results": results}, "acceptance.json")
+    print(f"[saved] {path}")
+    print(f"[acceptance] {len(results) - failed}/{len(results)} passed")
+    return 0 if failed == 0 else 1
 
 
 def run_real() -> int:
@@ -714,9 +921,11 @@ def run_real() -> int:
     print(f"[real mode] model={cfg.model} base={cfg.base_url} protocol={getattr(client, 'tool_protocol', 'native')}")
 
     store = make_store()
+    trace_dir = os.path.join("results", "traces")
 
     # step 1: single package A (draft §8 use case 1, live)
-    agent = PackageAgent(store, client, "A", "A-r1")
+    agent = PackageAgent(store, client, "A", "A-r1",
+                         trace_path=os.path.join(trace_dir, "A-A-r1.trace.json"))
     result_a = agent.run(INTENT)
     path = save_report({"single_A": result_a, "compress_stats": agent.compress_stats}, "real_single_A.json")
     print(f"[real single A] status={result_a['status']} stop={result_a['stop_reason']} "
@@ -725,17 +934,20 @@ def run_real() -> int:
     print("answer:", result_a.get("answer", "")[:300])
 
     # step 2: full batch A/B/C (use case 2 live)
-    runner = BatchRunner(store, lambda sid: client, package_concurrency=1)
+    runner = BatchRunner(store, lambda sid: client, package_concurrency=1, trace_dir=trace_dir)
     report = runner.run("real-demo-001", INTENT, SKILLS)
     bpath = save_report(report, "real_batch_demo-001.json")
     print(f"\n[real batch] counts={report['counts']}")
     for r in report["results"]:
         print(f"  {r['skill_id']}: {r['status']}/{r['stop_reason']} findings={len(r.get('findings', []))}")
     print(f"[saved] {bpath}")
+    print(f"[traces] {trace_dir}/（每包一份，含逐轮消息与工具返回）")
     return 0
 
 
 if __name__ == "__main__":
+    if "--real-acceptance" in sys.argv:
+        sys.exit(run_real_acceptance())
     if "--real" in sys.argv:
         sys.exit(run_real())
     sys.exit(main())
