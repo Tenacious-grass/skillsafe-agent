@@ -30,6 +30,8 @@ python3.13 holdout_exam.py --check             # 封存考卷离线自检（不�
 python3.13 holdout_exam.py --run --milestone   # 封存考卷 H1–H10，仅里程碑节点运行
 ```
 
+批量评测运行器（`results/` 内，不入库）支持并发（[实现细节方案 §7](../docs/方案草案/03-实现细节方案-两轮审查修订版.md) 评测运行器并发条款）：外部测试库 `results/stb_all.py` 与 S1–S9 单组 `results/flow_state_s19.py` 均接受 `--concurrency N`（默认 1 串行）。N 不应超过服务端并行槽位数（llama.cpp `/props` 的 `total_slots`，当前审读端点为 4）；每例独占快照登记、会话、预算与轨迹，模型客户端实例共享。`stb_all.py` 另支持 `--only <id,…>`（子集复跑）与 `--out/--trace-dir`（对照跑写入独立目录，避免污染基线）；判分、断点续跑与连续 3 例服务故障熔断不变，并发数与墙钟时间记入 `summary.json` 的 `_meta`。批次引擎 `BatchRunner` 的包并发上限（1/2）是产品调度设计，与评测运行器并发相互独立。
+
 开发集 = A/B/C、B0–B2 验收矩阵、S1–S9（`holdout_samples.py`，已参与过对照分析）。封存考卷 = H1–H10（`holdout_exam.py`，2026-12-07 构造后未跑过模型），`--run` 不带 `--milestone` 会拒绝执行；每次运行追加留痕到 `results/holdout_exam/runs.jsonl`，不据考卷逐题错因改规则。
 
 需要回看具体样例、工具轨迹和复跑结果时，查阅[验证记录](../docs/验证记录.md)。
