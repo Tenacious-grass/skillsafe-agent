@@ -66,6 +66,61 @@ def annotate_summary(summary: str, validation: dict) -> str:
     return summary + "\n\n[Harness 校验说明]\n" + "\n".join(f"- {n}" for n in notes)
 
 
+def strip_tool_envelopes(messages: list[dict], keep_recent: int = 4) -> tuple[list[dict], dict]:
+    """Level-1 compression (draft §4 分级压缩): lossless, program-only.
+
+    Older tool messages lose their JSON envelope (cursor, snapshot id, truncation
+    flags …) and become a compact "path:lines + verbatim text" list. The原文 is
+    kept character-for-character; the read index is untouched. Head (system +
+    first task message) and the most recent `keep_recent` messages stay as-is.
+    """
+    if len(messages) <= keep_recent + 2:
+        return messages, {"stripped": 0}
+    head = messages[:2]
+    body = messages[2:-keep_recent] if keep_recent else messages[2:]
+    recent = messages[-keep_recent:] if keep_recent else []
+    stripped = 0
+    new_body: list[dict] = []
+    for m in body:
+        if m.get("role") != "tool" or m.get("compacted"):
+            new_body.append(m)
+            continue
+        try:
+            payload = json.loads(str(m.get("content") or ""))
+        except (json.JSONDecodeError, TypeError):
+            new_body.append(m)
+            continue
+        compact = _compact_tool_payload(payload)
+        if compact is None:
+            new_body.append(m)
+            continue
+        new_body.append({"role": "user", "compacted": True,
+                         "content": f"[工具返回·紧凑格式] {compact}"})
+        stripped += 1
+    stats = {"stripped": stripped}
+    return head + new_body + recent, stats
+
+
+def _compact_tool_payload(payload: dict) -> str | None:
+    """Verbatim lines only; metadata dropped. None = not a compactable shape."""
+    if not isinstance(payload, dict) or payload.get("error"):
+        return None
+    path = payload.get("path")
+    if payload.get("lines") and path:
+        rows = [f"{l['line']}: {l['text']}" for l in payload["lines"]
+                if isinstance(l, dict) and "line" in l and "text" in l]
+        if rows:
+            return f"{path}\n" + "\n".join(rows)
+    if payload.get("matches") is not None:
+        rows = [f"{m['path']}:{m['line']}: {m.get('snippet', '')}"
+                for m in payload["matches"] if isinstance(m, dict)]
+        return "search 命中\n" + "\n".join(rows) if rows else "search 零命中"
+    if payload.get("entries") is not None:
+        rows = [str(e.get("path", e)) for e in payload["entries"]]
+        return "目录清单\n" + "\n".join(rows) if rows else "目录为空"
+    return None
+
+
 COMPRESS_PROMPT = (
     "请把以下审读历史压缩成摘要，必须保留：已检查的范围、支持与反对当前判断的证据及其原文位置"
     "（格式为 路径:行号 或 路径:起-止）、尚未解决的问题、以及后续仍需使用的最近原文要点。"
@@ -95,11 +150,12 @@ def should_compress(messages: list[dict], limit_tokens: int, threshold: float,
 
 
 def compress_messages(messages: list[dict], client, read_index: ReadIndex,
-                      keep_recent: int = 4) -> tuple[list[dict], dict]:
+                      keep_recent: int = 4, memory_block: str = "") -> tuple[list[dict], dict]:
     """Compress older history into an annotated summary; returns (new_messages, stats).
 
     keeps: system prompt, first user message (task context), the annotated summary,
-    and the most recent `keep_recent` messages.
+    the evidence-memory block (draft §4 读出流: program-verified quotes with
+    provenance, injected only here), and the most recent `keep_recent` messages.
     """
     if len(messages) <= keep_recent + 2:
         return messages, {"compressed": False}
@@ -125,11 +181,15 @@ def compress_messages(messages: list[dict], client, read_index: ReadIndex,
 
     new_messages = head + [
         {"role": "user", "content": f"[审读摘要（压缩自较早历史）]\n{annotated}"},
-    ] + recent
+    ]
+    if memory_block:
+        new_messages.append({"role": "user", "content": memory_block})
+    new_messages += recent
     stats = {
         "compressed": True,
         "removed_messages": len(old),
         "summary_chars": len(annotated),
         "validation": validation,
+        "memory_injected": bool(memory_block),
     }
     return new_messages, stats

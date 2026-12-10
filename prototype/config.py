@@ -16,6 +16,12 @@ class BudgetConfig:
     max_output_tokens: int = 4096     # per-request output cap
     min_output_tokens: int = 512      # floor, so a request never has zero room
     output_margin: int = 512          # headroom kept below the window
+    # per-package evidence memory (draft §4 单包证据记忆): extraction calls are
+    # capped and counted against max_total_tokens; failures degrade silently
+    memory_extract_limit: int = 8
+    # draft §4 提取攒批: accumulate new-read lines, flush at this threshold or
+    # before compression / wrap-up (whichever comes first)
+    memory_flush_lines: int = 120
 
 
 # used when neither the server nor the caller reports a context window

@@ -46,14 +46,15 @@ python3.13 holdout_exam.py --run --milestone   # 封存考卷 H1–H10，仅里�
 | 文件 | 草案章节 | 职责 |
 | --- | --- | --- |
 | `snapshot.py` | §2 送检目录与版本标识 | 登记送检目录、列出普通文件与跳过项 |
-| `tools.py` | §4 三种只读工具 | list_files / search_files / read_file，游标绑定快照与工具，EOF/超长行/编码边界 |
-| `agent.py` | §3 §5 单包会话 | 系统审计规则和 T01–T09 释义、目录与预扫首条消息、工具循环、压缩触发、最终 JSON 校验与修正、状态判定 |
-| `compress.py` | §4 上下文压缩 | 触发估算、摘要生成、Harness 逐位置核对（已证实/待校正/待核实三分类） |
+| `tools.py` | §4 三种只读工具 | list_files / search_files / read_file，游标绑定快照与工具，EOF/超长行/编码边界；search 命中片段前 24 字符/总长 80（瘦身），无 match_line；工具集固定三种，不设记忆检索工具 |
+| `agent.py` | §3 §4 §5 单包会话 | 系统审计规则和 T01–T09 释义、目录与预扫首条消息、工具循环、压缩触发、最终 JSON 校验与修正、状态判定；提取/复核单轮辅助调用（`extract_facts` / `check_conclusion`，不带工具、不进审读会话）与能力卡 |
+| `compress.py` | §4 上下文压缩 | 分级压缩：第一级 `strip_tool_envelopes` 程序无损剥壳（零调用），第二级摘要+逐位置核对（已证实/待校正/待核实）兜底；记忆块在第二级注入 |
+| `memory.py` | §4 单包证据记忆 | PackageMemory：写入门+四步决策（ADD/UPDATE/DELETE/NOOP，纯程序比对）、按位置检索、压缩注入块；进程内、按包隔离 |
 | `review.py` | §5 按需复核 | 结构化复核辅助函数，尚未接入主循环 |
-| `verify.py` | §4 §5 §6 | 读段索引、证据核验（引用必须在已读行段内）、状态×停止原因矩阵、预扫规则 |
+| `verify.py` | §4 §5 §6 | 读段索引、证据核验（引用必须在已读行段内）、状态×停止原因矩阵、预扫规则；记忆写入门 `validate_memory_entry`（封闭字段集、引文在所引行段内、已读、按包作用域、不可信标记）；结构一致性（确定默认行为的 answer 不得配空的 conditional_behaviors） |
 | `report.py` | §6 §7 | report_version 1.0 组装、counts（含 conditional_behaviors）、失败外壳、请求指纹 |
 | `batch.py` | §7 | 包并发 1/2、指纹登记与冲突拒绝、单包异常隔离、批次指标 |
-| `llm.py` | §7 | 配置驱动客户端（OpenAI 兼容）+ ScriptedClient 脚本替身 + SummarizingClient |
+| `llm.py` | §4 §7 | 配置驱动客户端（OpenAI 兼容）+ ScriptedClient 脚本替身 + SummarizingClient；可选 `response_format`（服务端拒绝时降级并记录）与 `capability_card` |
 | `fixtures.py` | §6 示例 | A/B/C 样例包（行号对齐草案示例） |
 
 ## 离线脚本覆盖
@@ -76,14 +77,28 @@ python3.13 holdout_exam.py --run --milestone   # 封存考卷 H1–H10，仅里�
 - 收尾前压缩：历史接近窗口时先压缩再发收尾请求，避免超窗被拒。
 - 窗口来源：服务端回报的窗口优先于配置值，服务端不回报时用配置值，都没有时用默认 16000；多模型端点按模型 id 匹配窗口。字段识别 `max_model_len` / `context_length` / `max_context_length`，以及 llama.cpp 的 `meta.n_ctx`（实际加载上下文，非训练上限 `n_ctx_train`）。
 - 校验聚合：多处违规在一次校验中全部返回，修正回路不会因单条错误多绕几轮。
-- 轨迹留档：每个包写出 trace JSON，含每轮工具返回与最终提交正文；失败、收尾终止的包同样落盘。
+- 轨迹留档：每个包写出 trace JSON，含每轮工具返回与最终提交正文；失败、收尾终止的包同样落盘。轨迹同时含能力卡（模型、窗口及来源、工具协议、采样、可复现性）与辅助调用记录。
+- 辅助调用角色：提取与复核单轮调用不携带工具、不修改审读会话消息，用量计入包预算；坏 JSON、非法 decision、缺 facts 时返回 None 并记录原因；不支持 `response_format` 的旧客户端走纯 JSON 路径。服务端拒绝结构化输出时降级重试一次并在客户端状态留痕。
+- 记忆写入门：封闭字段集之外的键（如 category、verdict、instruction）被拒；引文不在所引行段内、行段未读、路径越清单、跨包/跨快照作用域、缺 `untrusted_package` 标记均被拒；包内指令性文字只能以逐字引文加出处的形式作为事实通过。
+- 单包证据记忆：ADD/NOOP/UPDATE/DELETE 四步决策各有用例（DELETE 由目录内容变化触发，仅程序判定）；提取次数上限生效；`memory_enabled=False` 时完全跳过提取（默认值，真实入口显式开启）；压缩注入块带出处与不可信标记；轨迹含 memory 记录（entries/decisions/extracts）。
+- 提取攒批：新读行段累积到 `memory_flush_lines`（默认 120 行）才提取一次；压缩执行前与收尾提交前各有一个 flush 时点；小读取保持 pending 不调用；flush 尊重次数上限与 token 预留线。
+- 分级压缩：第一级剥掉旧 tool 消息的 JSON 外壳、原文逐字保留（错误返回与非 tool 消息不动，二次执行无操作）；小窗口下第一级先于摘要执行；仍超阈值才走第二级。轨迹含 strip_stats。
+- 工具瘦身与指引：search 命中无 match_line、snippet ≤80 字符、命中点前导 24 字符；参数/路径/游标/未知工具四类错误均带固定 hint；工具集断言恰为三种只读工具。
+- 结构一致性：answer 为「会」且 conditional_behaviors 为空时被拒，错误点名该字段，同一会话补上条件路径后被接受；answer 为「无法确定」且数组为空时通过。
+- 预算维度：`budget_exhausted` 的轨迹记录 `budget_dimension`（rounds／deadline／tokens），gaps 追加对应的一句；停止原因枚举不变。
+- 无进展收尾：同一行段连续重复读取 3 轮（首次读取不计）且无提交尝试，即以 `no_progress` 收尾；其间读到新行段则计数清零，会话继续。
+- 报告侧引文校验：evidence 不带 `quote` 的释义型 fact 照常通过；`quote` 逐字在所引行段内通过；不在行段内被拒且错误点名证据 id（「引用待校正」），同会话改正后被接受；所引行段未读同样被拒。
+- 修正回路封顶：连续 2 次提交未通过解析或校验即按 `invalid_output` 收尾（不再烧满轮数预算），合法的收尾提交保留证据；两次失败之间回到工具取证则计数清零。
+- 复核边界：一次正常审读的轨迹中复核调用为 0（复核角色未接入主循环，边界条款见 03 §5）。
 - 验收矩阵：B0/B1/B2 三组代码完全相同、只差 `runtime.json`；C 有独立的 `report.py` 并拆成两个 intent。`check_acceptance` 能拒绝错误 findings 与错误条件状态。
 - 批次按输入顺序返回，counts 总和等于送检数。
 
 ## 已知边界
 
 - 请求指纹登记在同一批次执行器实例内生效；相同请求仍会重新执行，尚未实现任务或结果复用（§7）。
-- 模型可在原会话回读并填写报告的 `reviews`；程序尚未接入独立的结构化复核步骤或新会话对照。
+- 模型可在原会话回读并填写报告的 `reviews`；独立的复核角色接口（`check_conclusion`）已实现并冒烟通过，维持不接入主循环——是否启用由 03 §8 的原会话/新会话对照决定（边界条款见 03 §5，2026-12-10）。接入后复核返回也只进轨迹，不改报告字段。
+- 能力卡如实记录不可复现：客户端发送 `temperature=0` 但不发送种子，服务端采样（如 llama.cpp seed=-1）不受控；运行间波动须靠重复对照，不能靠单次结果。
+- 记忆为进程内单包对象，包结束即销毁；跨包长期记忆与外部存储（Redis 等）明确不做，重估触发条件见 03 §4。`PackageAgent` 默认 `memory_enabled=False`，真实入口需显式开启；报告侧 evidence 的 fact 是否同样按「引文必须在行段内」收紧，由验证模块决定。
 - `--real` 在 AUDIT 配置缺失时给出明确指引并退出（exit 2），不会静默失败。
 - 证据核验只校验「位置已读、可定位」；「原文能否支持该句话」由模型判断（草案 §5 复核分工）。
 - 模型退化仍拦不住，但影响被限制在单次输出内：每次请求带 `max_tokens`，模型写飞时会被截断，历史不会一次性顶满窗口。窗口读不到服务端元数据时按默认 16000 分配额度；服务端不回报 `prompt_tokens` 时退回字符估算，该估算对中文偏低，压缩可能偏晚。复现与对比见[验证记录](../docs/验证记录.md) 2026-11-30。

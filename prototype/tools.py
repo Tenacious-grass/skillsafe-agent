@@ -155,14 +155,14 @@ def search_files(info: SnapshotInfo, args: dict, limits: ToolLimits) -> dict:
             idx = line.find(query)
             if idx == -1:
                 continue
-            start = max(0, idx - 40)
+            # draft §4 返回瘦身: 24 chars of lead-in, 80 total — enough to
+            # locate; full text comes from read_file. match_line removed (dup of line).
+            start = max(0, idx - 24)
             hits.append(
                 {
                     "path": rel,
                     "line": lineno,
-                    "snippet": line[start : start + 120],
-                    # exact hit range: usable as a one-line evidence location
-                    "match_line": lineno,
+                    "snippet": line[start : start + 80],
                 }
             )
     page = hits[offset : offset + limits.search_page]

@@ -102,6 +102,9 @@ class OpenAIChatClient:
         self.base_url = (base_url or "").rstrip("/")
         self.tool_protocol = "native"  # auto-degrades to "text" on vLLM without tool parsers
         self._window: int | None = None
+        # structured-output support (draft §4 调用角色): probed on first use,
+        # degrades to plain-JSON parsing when the server rejects response_format
+        self.structured_output = "unknown"  # unknown | supported | unsupported
         client_kwargs: dict = {}
         if source_ip:
             if not _can_bind(source_ip):
@@ -135,18 +138,50 @@ class OpenAIChatClient:
         self._window = _pick_window(payload, self.model)
         return self._window
 
+    def capability_card(self) -> dict:
+        """Draft §4 能力卡: what this client can actually promise for a run.
+
+        `reproducible` stays False: the client sends temperature=0 but no seed,
+        and server-side sampling (llama.cpp seed=-1 etc.) is not controlled here —
+        observed run-to-run drift must not be masked by temperature=0.
+        """
+        return {
+            "model": self.model,
+            "tool_protocol": self.tool_protocol,
+            "structured_output": self.structured_output,
+            "sampling": {"temperature": 0, "seed_sent": False},
+            "reproducible": False,
+        }
+
     def chat(self, messages: list[dict], tools: list | None = None,
-             max_tokens: int | None = None) -> tuple[dict, dict]:
+             max_tokens: int | None = None, response_format: dict | None = None) -> tuple[dict, dict]:
         if self.tool_protocol == "text":
-            return self._chat_text_protocol(messages, tools, max_tokens)
+            return self._chat_text_protocol(messages, tools, max_tokens, response_format)
         try:
-            return self._chat_native(messages, tools, max_tokens)
+            return self._chat_native(messages, tools, max_tokens, response_format)
         except ModelClientError as exc:
             if "tool" in str(exc).lower():
                 # vLLM without --enable-auto-tool-choice: fall back to text protocol
                 self.tool_protocol = "text"
-                return self._chat_text_protocol(messages, tools, max_tokens)
+                return self._chat_text_protocol(messages, tools, max_tokens, response_format)
             raise
+
+    def _format_kwargs(self, response_format: dict | None) -> dict:
+        """response_format is only sent while the server has not rejected it."""
+        if response_format and self.structured_output != "unsupported":
+            return {"response_format": response_format}
+        return {}
+
+    def _note_format_rejection(self, exc: Exception, response_format: dict | None) -> bool:
+        """True when the failure looks like a response_format rejection, so the
+        caller may retry once without it (draft §4: degrade and record)."""
+        if not response_format or self.structured_output == "unsupported":
+            return False
+        text = str(exc).lower()
+        if any(k in text for k in ("response_format", "json_object", "json_schema", "structured")):
+            self.structured_output = "unsupported"
+            return True
+        return False
 
     @staticmethod
     def _normalize_outbound(messages: list[dict], protocol: str) -> list[dict]:
@@ -180,21 +215,28 @@ class OpenAIChatClient:
         return out
 
     def _chat_native(self, messages: list[dict], tools: list | None,
-                     max_tokens: int | None = None) -> tuple[dict, dict]:
+                     max_tokens: int | None = None,
+                     response_format: dict | None = None) -> tuple[dict, dict]:
         try:
             resp = self._client.chat.completions.create(
                 model=self.model,
                 messages=self._normalize_outbound(messages, "native"),
                 tools=tools or None,
                 temperature=0,
+                **self._format_kwargs(response_format),
                 **({"max_tokens": max_tokens} if max_tokens else {}),
             )
         except Exception as exc:
+            if self._note_format_rejection(exc, response_format):
+                return self._chat_native(messages, tools, max_tokens, None)
             raise ModelClientError(str(exc)) from exc
+        if response_format and self.structured_output == "unknown":
+            self.structured_output = "supported"
         return self._extract(resp)
 
     def _chat_text_protocol(self, messages: list[dict], tools: list | None,
-                            max_tokens: int | None = None) -> tuple[dict, dict]:
+                            max_tokens: int | None = None,
+                            response_format: dict | None = None) -> tuple[dict, dict]:
         msgs = self._normalize_outbound(messages, "text")
         if tools:
             spec = json.dumps(tools, ensure_ascii=False)
@@ -207,10 +249,15 @@ class OpenAIChatClient:
         try:
             resp = self._client.chat.completions.create(
                 model=self.model, messages=msgs, temperature=0,
+                **self._format_kwargs(response_format),
                 **({"max_tokens": max_tokens} if max_tokens else {}),
             )
         except Exception as exc:
+            if self._note_format_rejection(exc, response_format):
+                return self._chat_text_protocol(messages, tools, max_tokens, None)
             raise ModelClientError(str(exc)) from exc
+        if response_format and self.structured_output == "unknown":
+            self.structured_output = "supported"
         msg, usage = self._extract(resp)
         # parse text-protocol tool calls out of the content (tolerant matching)
         content = msg.get("content") or ""
@@ -271,7 +318,9 @@ class ScriptedClient:
         self.i = 0
 
     def chat(self, messages: list[dict], tools: list | None = None,
-             max_tokens: int | None = None) -> tuple[dict, dict]:
+             max_tokens: int | None = None, response_format: dict | None = None) -> tuple[dict, dict]:
+        # response_format is accepted for interface parity; scripted replies are
+        # fixed strings, so the offline harness exercises the plain-JSON path.
         if self.i >= len(self.steps):
             raise ModelClientError("script exhausted before submission")
         step = self.steps[self.i]
