@@ -4,6 +4,7 @@
 
 *Evidence-grounded static security auditing for AI Agent skill packages.*
 
+[![CI](https://github.com/Tenacious-grass/skillsafe-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/Tenacious-grass/skillsafe-agent/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-blue)
 ![Report](https://img.shields.io/badge/report-protocol%201.0-informational)
@@ -100,7 +101,7 @@ python3 run_usecases.py        # 脚本化替身跑全部用例
 ALL CHECKS PASSED (all use cases; coverage list in prototype/README)
 ```
 
-`ALL CHECKS PASSED` 表示全部离线用例通过：单包闭环、批次并发一致性、压缩后引用可定位、证据校验与修正回路、记忆写入门、收尾兜底等（完整清单见[原型 README](prototype/README.md)）。
+`ALL CHECKS PASSED` 表示全部离线用例通过：单包闭环、批次并发一致性、压缩后引用可定位、证据校验与修正回路、记忆写入门、收尾兜底等（完整清单见[原型 README](prototype/README.md)）。同一套用例在每次 push / PR 时由 [GitHub Actions](https://github.com/Tenacious-grass/skillsafe-agent/actions/workflows/ci.yml) 在 Python 3.10 与 3.13 上自动运行——顶部 CI 徽章即其实时状态。
 
 ### 接真实模型
 

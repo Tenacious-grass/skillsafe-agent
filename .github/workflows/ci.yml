@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  offline-usecases:
+    name: Offline use cases (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # 离线用例只用标准库：不需要密钥、不访问网络、不装依赖。
+      # ALL CHECKS PASSED 且退出码 0 即通过；真实模型模式不在 CI 中运行。
+      - name: Run offline use cases
+        working-directory: prototype
+        run: python run_usecases.py
